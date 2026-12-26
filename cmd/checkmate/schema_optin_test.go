@@ -25,7 +25,7 @@ func TestTUIEditUsesSchemaOnlyWhenRequested(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := newModel(files)
+	m := sizedFixture(files)
 	m.schema = schema
 	if !strings.Contains(m.View(), "Schema: ON") {
 		t.Fatal("TUI does not disclose opt-in validation")

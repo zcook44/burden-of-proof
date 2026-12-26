@@ -15,7 +15,7 @@ func TestSelectionStartsEmptyAndCanSelectMatchingStatus(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := newModel(files)
+	m := sizedFixture(files)
 	if m.selectedCount() != 0 {
 		t.Fatal("hosts selected by default")
 	}
@@ -42,7 +42,7 @@ func TestPreflightRefusesStaleLaterHostWithoutWritingEarlier(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := newModel(files)
+	m := sizedFixture(files)
 	m = key(m, "A")
 	m = key(m, "e")
 	m = key(m, "1")

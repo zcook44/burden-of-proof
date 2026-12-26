@@ -27,7 +27,14 @@ const (
 	hostSearch
 	details
 	preview
+	reconcile
 )
+
+type replacement struct {
+	file    int
+	digest  [32]byte
+	pending int
+}
 
 type match struct {
 	file     int
@@ -45,12 +52,16 @@ type model struct {
 	benchmark                                    string
 	groups                                       []group
 	cursor, host, filter, searchCursor           int
+	reviewHost, savedCursor, savedHost           int
 	savedQuery, savedHostQuery                   string
 	severityFilter                               int
 	height, detailOffset                         int
 	stage                                        stage
 	target, note, query, hostQuery, message, ack string
 	width                                        int
+	// Optional per-model fault injection; it cannot turn a failed check into success.
+	beforeIO func(operation, path string) error
+	written  replacement // active only while reconciling a successful rename
 }
 
 var filters = []string{"all", "not_reviewed", "open", "not_a_finding", "not_applicable"}
@@ -58,7 +69,7 @@ var severities = []string{"all", "high", "medium", "low"}
 var choices = []string{"open", "not_a_finding", "not_applicable", "not_reviewed"}
 
 func newModel(files []checklist.File) model {
-	m := model{files: files, width: 100, height: 30}
+	m := model{files: files} // Applying is locked until Bubble Tea measures the real terminal.
 	indexes := map[string]int{}
 	for fi, f := range files {
 		for ri, r := range f.Rules {
@@ -163,18 +174,34 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if k == "ctrl+c" {
 			return m, tea.Quit
 		}
+		if m.stage == reconcile {
+			switch k {
+			case "q":
+				return m, tea.Quit
+			case "r":
+				if err := m.reloadWritten(); err != nil {
+					m.message = err.Error()
+				} else {
+					m.stage = browse
+					m.message = fmt.Sprintf("Reload verified; %d pending. No writes retried.", m.written.pending)
+					m.clamp()
+				}
+			}
+			return m, nil
+		}
 		if m.stage == search || m.stage == hostSearch {
 			return m.updateSearch(msg)
 		}
 		if m.stage == comment {
 			switch k {
 			case "esc":
+				m.note, m.target = "", ""
 				m.stage = browse
 				return m, nil
 			case "enter":
 				if strings.TrimSpace(m.note) != "" {
 					m.stage = confirm
-					m.host = 0
+					m.reviewHost = 0
 				} else {
 					m.message = "A comment is required"
 				}
@@ -208,17 +235,22 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if m.stage == confirm {
-			m.moveHost(k, m.selectedCount(), m.confirmPage())
+			m.reviewHost = pageFocus(k, m.reviewHost, m.selectedCount(), m.confirmPage())
 			if k == "v" && m.selectedCount() > 0 {
 				m.detailOffset = 0
 				m.stage = preview
 				return m, nil
 			}
-			if k == "esc" || k == "n" {
+			if k == "e" {
+				m.stage = comment
+				return m, nil
+			}
+			if k == "esc" || k == "n" || k == "N" {
+				m.note, m.target = "", ""
 				m.stage = browse
 				return m, nil
 			}
-			if k == "y" || k == "enter" {
+			if msg.Type == tea.KeyRunes && !msg.Alt && !msg.Paste && (k == "y" || k == "Y") && m.reviewFits() {
 				if m.bulkOpenDowngrade() {
 					m.stage = guard
 					m.ack = ""
@@ -234,7 +266,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.stage = confirm
 				return m, nil
 			case "enter":
-				if m.ack == "OVERRIDE" {
+				if m.ack == "OVERRIDE" && m.reviewFits() {
 					m.apply()
 				} else {
 					m.message = "Type OVERRIDE to authorize this bulk change"
@@ -264,7 +296,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case "home":
 				m.detailOffset = 0
 			case "tab":
-				m.host = min(m.selectedCount()-1, m.host+1)
+				m.reviewHost = min(m.selectedCount()-1, m.reviewHost+1)
 				m.detailOffset = 0
 			}
 			return m, nil
@@ -315,7 +347,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if len(visible) > 0 {
 				n := len(m.hostIndices(m.groups[visible[m.cursor]]))
 				rows, _ := m.browseSplit(n)
-				m.moveHost(k, n, rows)
+				m.host = pageFocus(k, m.host, n, rows)
 			}
 		case "space", " ":
 			if len(visible) > 0 {
@@ -357,10 +389,12 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.cursor = 0
 			m.host = 0
 		case "/":
+			m.savedCursor, m.savedHost = m.cursor, m.host
 			m.savedQuery = m.query
 			m.searchCursor = 0
 			m.stage = search
 		case "h":
+			m.savedCursor, m.savedHost = m.cursor, m.host
 			m.savedHostQuery = m.hostQuery
 			m.searchCursor = 0
 			m.stage = hostSearch
@@ -392,6 +426,7 @@ func (m *model) updateSearch(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		} else {
 			m.hostQuery = m.savedHostQuery
 		}
+		m.cursor, m.host = m.savedCursor, m.savedHost
 		m.stage = browse
 		m.clamp()
 		return *m, nil
@@ -517,6 +552,7 @@ func trimWord(s string) string {
 	return string(r[:i])
 }
 func (m *model) apply() {
+	defer m.clamp()
 	visible := m.visible()
 	if len(visible) == 0 {
 		m.stage = browse
@@ -533,6 +569,7 @@ func (m *model) apply() {
 			return
 		}
 	}
+	pending := m.selectedCount()
 	changed := 0
 	for i := range g.matches {
 		ref := &g.matches[i]
@@ -540,25 +577,62 @@ func (m *model) apply() {
 			continue
 		}
 		f := m.files[ref.file]
-		if err := checklist.Edit(f, ref.rule, m.target, m.note); err != nil {
-			m.message = fmt.Sprintf("Stopped after %d updates: %v", changed, err)
+		var err error
+		var digest *[32]byte
+		if m.beforeIO != nil {
+			err = m.beforeIO("edit", f.Path)
+		}
+		if err == nil {
+			digest, err = checklist.EditWithReceipt(f, ref.rule, m.target, m.note)
+		}
+		if digest == nil {
+			m.message = fmt.Sprintf("Stopped: %d updated, %d pending: %v", changed, pending, err)
 			m.stage = browse
 			return
 		}
-		loaded, err := checklist.Load(f.Path)
-		if err != nil {
-			m.message = fmt.Sprintf("Updated %s but reload failed: %v", f.Path, err)
-			m.stage = browse
-			return
-		}
-		m.files[ref.file] = loaded
+		ref.selected = false // Never replay a successful rename, even if reload fails.
+		pending--
 		changed++
-	}
-	for i := range g.matches {
-		g.matches[i].selected = false
+		m.written = replacement{file: ref.file, digest: *digest, pending: pending}
+		if err == nil {
+			err = m.reloadWritten()
+		}
+		if err != nil {
+			m.message = err.Error()
+			m.stage = reconcile
+			return
+		}
 	}
 	m.message = fmt.Sprintf("Updated %d checklist(s) in place", changed)
 	m.stage = browse
+}
+func (m *model) reloadWritten() error {
+	w := m.written
+	path := m.files[w.file].Path
+	if m.beforeIO != nil {
+		if err := m.beforeIO("reload", path); err != nil {
+			return err
+		}
+	}
+	loaded, err := checklist.Load(path)
+	if err != nil {
+		return err
+	}
+	if loaded.Digest != w.digest {
+		return fmt.Errorf("replacement bytes differ; inspect file before restarting")
+	}
+	// Maintain the same rule indices as DiscoverBenchmark, including on retry.
+	if m.benchmark != "" {
+		kept := loaded.Rules[:0]
+		for _, r := range loaded.Rules {
+			if r.Benchmark == m.benchmark {
+				kept = append(kept, r)
+			}
+		}
+		loaded.Rules = kept
+	}
+	m.files[w.file] = loaded
+	return nil
 }
 func (m model) bulkOpenDowngrade() bool {
 	refs := m.selectedRefs()

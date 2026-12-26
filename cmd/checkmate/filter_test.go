@@ -13,7 +13,7 @@ func TestHostSearchLimitsDisplayedHostsAndSelectionScope(t *testing.T) {
 	sample(t, root, "r1", "open")
 	sample(t, root, "r2", "open")
 	files, _ := checklist.Discover(root)
-	m := newModel(files)
+	m := sizedFixture(files)
 	m = key(m, "h")
 	for _, r := range "r2" {
 		m = key(m, string(r))
@@ -36,7 +36,7 @@ func TestStatusAndHostSearchIntersect(t *testing.T) {
 	sample(t, root, "r1", "open")
 	sample(t, root, "r2", "not_reviewed")
 	files, _ := checklist.Discover(root)
-	m := newModel(files)
+	m := sizedFixture(files)
 	m = key(m, "h")
 	for _, r := range "r1" {
 		m = key(m, string(r))
@@ -60,7 +60,7 @@ func TestSeverityFilterCyclesGroupSeverities(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := newModel(files)
+	m := sizedFixture(files)
 	if len(m.visible()) != 2 {
 		t.Fatal("fixture did not have two groups")
 	}

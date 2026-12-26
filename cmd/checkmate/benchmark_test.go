@@ -31,7 +31,7 @@ func TestNamedBenchmarkOpensOnlyThatChecklist(t *testing.T) {
 	if err != nil || len(named) != 1 || named[0].Rules[0].Benchmark != "Cisco_IOS_STIG" {
 		t.Fatalf("named: %v %+v", err, named)
 	}
-	m := newModel(named)
+	m := sizedFixture(named)
 	m.benchmark = "Cisco_IOS_STIG"
 	if !strings.Contains(m.View(), "Benchmark: Cisco_IOS_STIG") || strings.Contains(m.View(), "V-230228") {
 		t.Fatal(m.View())
@@ -48,7 +48,7 @@ func TestUnnamedDiscoveryHeaderStaysUnscoped(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(newModel(files).View(), "Benchmark:") {
+	if strings.Contains(sizedFixture(files).View(), "Benchmark:") {
 		t.Fatal("unnamed session announced a benchmark")
 	}
 }

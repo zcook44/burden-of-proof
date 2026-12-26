@@ -12,7 +12,7 @@ func TestMultilineCommentPersistsAndRenders(t *testing.T) {
 	root := t.TempDir()
 	p := sample(t, root, "r1", "open")
 	files, _ := checklist.Discover(root)
-	m := newModel(files)
+	m := sizedFixture(files)
 	m = key(m, "space")
 	m = key(m, "e")
 	m = key(m, "1")

@@ -53,27 +53,27 @@ func (m model) selectedRefs() []match {
 	return out
 }
 func (m model) selectedCount() int { return len(m.selectedRefs()) }
-func (m *model) moveHost(k string, count, page int) {
+func pageFocus(k string, focus, count, page int) int {
 	if count == 0 {
-		m.host = 0
-		return
+		return 0
 	}
 	if page < 1 {
 		page = 1
 	}
 	switch k {
 	case "pgdown":
-		m.host = min(count-1, m.host+page)
+		return min(count-1, focus+page)
 	case "pgup":
-		m.host = max(0, m.host-page)
+		return max(0, focus-page)
 	case "home":
-		m.host = 0
+		return 0
 	case "end":
-		m.host = count - 1
+		return count - 1
 	}
+	return focus
 }
 func (m model) frame(lines []string) string {
-	w := max(40, m.width)
+	w := max(4, m.width)
 	inner := w - 4
 	for i, line := range lines {
 		lines[i] = ansi.Truncate(line, inner, "…")
@@ -82,6 +82,17 @@ func (m model) frame(lines []string) string {
 }
 func (m model) separator() string { return strings.Repeat("─", max(36, m.width-4)) }
 func (m model) render() string {
+	if m.stage == reconcile {
+		path := m.files[m.written.file].Path
+		return m.frame([]string{"Writes blocked: reload required", "r reload (read-only)  q quit", fmt.Sprintf("%d pending; no automatic retry", m.written.pending), "Replaced: " + safe(hostLabel(path)), safe(path), safe(m.message)})
+	}
+	if (m.stage == confirm || m.stage == guard) && !m.reviewFits() {
+		hint := "N/Esc discard draft"
+		if m.stage == guard {
+			hint = "Esc back to review"
+		}
+		return m.frame([]string{"Resize to 80x24 to apply.", hint})
+	}
 	visible := m.visible()
 	schemaMode := "OFF"
 	if m.schema != nil {
@@ -93,10 +104,16 @@ func (m model) render() string {
 	}
 	lines = append(lines, fmt.Sprintf("Status: %s  Severity: %s  Search: %s  Host: %s  %d matches", filters[m.filter], severities[m.severityFilter], safe(m.query), safe(m.hostQuery), len(visible)), m.separator())
 	if len(visible) == 0 {
-		lines = append(lines, "No matching controls.", m.separator(), "/ STIG search  h host search  f status  F severity  q quit")
-		return m.overlayStage(m.frame(lines), group{})
+		lines = append(lines, "No matching controls.", "/ STIG search  h host search", "f status  F severity  q quit")
+		if m.message != "" {
+			lines = append(lines, "Notice: "+safe(m.message))
+		}
+		return m.overlayStage(m.frame(lines))
 	}
 	g := m.groups[visible[m.cursor]]
+	if m.stage == confirm {
+		return m.confirmDialog(g, m.confirmPage())
+	}
 	r := g.sample
 	if m.stage == details {
 		return m.renderDetails(g)
@@ -140,15 +157,13 @@ func (m model) render() string {
 	lines = append(lines, m.separator())
 	switch m.stage {
 	case browse:
-		lines = append(lines, "j/k controls  Tab host  Space select  A all  c none  /,h find  v details  e edit  f/F filters  Esc clears notice  q quit")
-	case confirm:
-		lines = append(lines, "Y apply   N/Esc cancel   v preview   PgUp/PgDn hosts")
+		lines = append(lines, "j/k controls  Tab/Shift+Tab host  Space select  m match  A all  c none", "/,h find  f/F filters  v details  e edit  Esc clear notice  q quit")
 	case search, hostSearch:
 		lines = append(lines, "Finder is open")
 	case choose:
-		lines = append(lines, "State: 1 Open   2 Not a Finding   3 Not Applicable   4 Not Reviewed   Esc cancel")
+		lines = append(lines, "1/o Open   2/n Not a Finding   3/a Not Applicable   4/r Not Reviewed", "Esc cancel")
 	case comment:
-		lines = append(lines, "New state: "+statusBadge(m.target)+"   Comment (Ctrl+J newline, Enter review, Esc cancel):")
+		lines = append(lines, "New state: "+statusBadge(m.target), "Comment: Ctrl+J newline  Enter review  Esc discard draft")
 		wrapped := wrapLines(m.note, max(1, m.width-7))
 		start := max(0, len(wrapped)-3)
 		lines = append(lines, wrapped[start:]...)
@@ -157,19 +172,10 @@ func (m model) render() string {
 	if m.message != "" {
 		lines = append(lines, "Notice: "+safe(m.message))
 	}
-	return m.overlayStage(m.frame(lines), g)
+	return m.overlayStage(m.frame(lines))
 }
-func (m model) overlayStage(framed string, g group) string {
+func (m model) overlayStage(framed string) string {
 	switch m.stage {
-	case confirm:
-		page := m.confirmPage()
-		dialog := m.confirmDialog(g, page)
-		bgH := lipgloss.Height(framed)
-		for page > 1 && lipgloss.Height(dialog) > bgH-2 {
-			page--
-			dialog = m.confirmDialog(g, page)
-		}
-		return overlayCenter(framed, dialog)
 	case search, hostSearch:
 		return overlayCenter(framed, m.searchDialog())
 	default:
@@ -221,6 +227,7 @@ func (m model) searchRow(i, inner int) string {
 	g := m.groups[m.visible()[i]]
 	return fmt.Sprintf("%-14s %-18s %s", clip(g.sample.ID, 14), clip(g.sample.Benchmark, 18), clip(g.sample.Title, max(8, inner-40)))
 }
+func (m model) reviewFits() bool { return m.width >= 80 && m.height >= 24 }
 func (m model) confirmPage() int {
 	switch {
 	case m.height < 28:
@@ -232,14 +239,14 @@ func (m model) confirmPage() int {
 	}
 }
 func (m model) confirmDialog(g group, page int) string {
-	inner := max(24, m.width-18)
+	inner := max(24, m.width-2)
 	selected := m.selectedRefs()
 	if page < 1 {
 		page = 1
 	}
 	start := 0
 	if len(selected) > 0 {
-		start = (min(m.host, len(selected)-1) / page) * page
+		start = (min(m.reviewHost, len(selected)-1) / page) * page
 	}
 	end := min(len(selected), start+page)
 	counts := map[string]int{}
@@ -269,7 +276,7 @@ func (m model) confirmDialog(g group, page int) string {
 		}
 		note := clip(strings.ReplaceAll(m.note, "\n", " ↵ "), max(8, inner/2))
 		if uniformComment {
-			lines = append(lines, clip(oldComment, max(8, inner/2))+"  →  "+note)
+			lines = append(lines, clip(safe(oldComment), max(8, inner/2))+"  →  "+note)
 		} else {
 			lines = append(lines, "New comment  "+note)
 		}
@@ -278,12 +285,15 @@ func (m model) confirmDialog(g group, page int) string {
 			ref := selected[i]
 			old := m.files[ref.file].Rules[ref.rule]
 			focus := " "
-			if i == min(m.host, len(selected)-1) {
+			if i == min(m.reviewHost, len(selected)-1) {
 				focus = ">"
 			}
-			lines = append(lines, fmt.Sprintf("%s %-16s %s  →  %s", focus, clip(hostLabel(m.files[ref.file].Path), 16), statusBadge(old.Status), statusBadge(m.target)))
+			lines = append(lines, fmt.Sprintf("%s %-16s %s  →  %s", focus, clip(safe(hostLabel(m.files[ref.file].Path)), 16), statusBadge(old.Status), statusBadge(m.target)))
 		}
-		lines = append(lines, "", fmt.Sprintf("Hosts %d-%d of %d    Nothing is written until Y.", start+1, end, len(selected)), "Provenance sidecars stay stale after Y.", "Y apply    N/Esc cancel    v preview")
+		lines = append(lines, "", fmt.Sprintf("Hosts %d-%d of %d   PgUp/PgDn page   Home/End jump", start+1, end, len(selected)), "Provenance sidecars stay stale after Y.", "y/Y apply   n/N/Esc discard draft   e edit comment   v preview")
+	}
+	for i := range lines {
+		lines[i] = ansi.Truncate(lines[i], inner-2, "…")
 	}
 	return lipgloss.NewStyle().Border(lipgloss.DoubleBorder()).BorderForeground(lipgloss.Color("#E8B86D")).Padding(0, 1).Width(inner).Render(strings.Join(lines, "\n"))
 }
@@ -328,53 +338,23 @@ func overlayCenter(bg, fg string) string {
 	}
 	return strings.Join(bgLines, "\n")
 }
-func (m model) renderConfirm(g group) string {
-	selected := m.selectedRefs()
-	size := m.pageSize()
-	start := 0
-	if len(selected) > 0 {
-		start = (min(m.host, len(selected)-1) / size) * size
-	}
-	end := min(len(selected), start+size)
-	counts := map[string]int{}
-	for _, ref := range selected {
-		counts[m.files[ref.file].Rules[ref.rule].Status]++
-	}
-	lines := []string{"CHECKMATE   Review changes", fmt.Sprintf("%s  %s   severity: %s", safe(g.sample.Benchmark), safe(g.sample.ID), strings.ToUpper(safe(g.sample.Severity))), m.separator(), "New state: " + statusBadge(m.target), "New comment: " + safe(strings.ReplaceAll(m.note, "\n", " ↵ ")), fmt.Sprintf("Selected old states: Open %d · Not a Finding %d · Not Applicable %d · Not Reviewed %d", counts["open"], counts["not_a_finding"], counts["not_applicable"], counts["not_reviewed"]), m.separator(), fmt.Sprintf("Affected checklists   %d selected of %d", len(selected), len(g.matches))}
-	for i := start; i < end; i++ {
-		ref := selected[i]
-		path := m.files[ref.file].Path
-		old := m.files[ref.file].Rules[ref.rule]
-		focus := " "
-		if i == m.host {
-			focus = ">"
-		}
-		lines = append(lines, fmt.Sprintf("%s UPDATE %-15s %s -> %s", focus, safe(filepath.Base(filepath.Dir(path))), statusBadge(old.Status), statusBadge(m.target)))
-		lines = append(lines, fmt.Sprintf("  Comment: %s -> %s", safe(old.Comment), safe(strings.ReplaceAll(m.note, "\n", " ↵ "))))
-	}
-	if len(selected) > 0 {
-		lines = append(lines, fmt.Sprintf("Selected hosts %d-%d of %d   PgUp/PgDn pages   Home/End jumps", start+1, end, len(selected)))
-	} else {
-		lines = append(lines, "No hosts selected; no files will change.")
-	}
-	lines = append(lines, m.separator(), "Existing CKLBs replaced; provenance sidecars remain stale.", "PgUp/PgDn hosts   v full per-host preview   Y/Enter apply   N/Esc cancel")
-	return m.frame(lines)
-}
 func (m model) renderPreview(g group) string {
 	selected := m.selectedRefs()
 	if len(selected) == 0 {
-		return m.renderConfirm(g)
+		return m.confirmDialog(g, m.confirmPage())
 	}
-	ref := selected[min(m.host, len(selected)-1)]
+	ref := selected[min(m.reviewHost, len(selected)-1)]
 	old := m.files[ref.file].Rules[ref.rule]
-	content := []string{"Host: " + safe(m.files[ref.file].Path), "Old state: " + statusBadge(old.Status), "Old comment:"}
+	content := []string{"Host: " + safe(hostLabel(m.files[ref.file].Path))}
+	content = append(content, wrapLines(m.files[ref.file].Path, max(1, m.width-6))...)
+	content = append(content, "Old state: "+statusBadge(old.Status), "Old comment:")
 	content = append(content, wrapLines(old.Comment, max(1, m.width-6))...)
 	content = append(content, "", "New state: "+statusBadge(m.target), "New comment:")
 	content = append(content, wrapLines(m.note, max(1, m.width-6))...)
 	size := max(1, m.height-10)
 	start := min(m.detailOffset, max(0, len(content)-1))
 	end := min(len(content), start+size)
-	lines := []string{fmt.Sprintf("CHECKMATE   Full change preview  host %d/%d", min(m.host, len(selected)-1)+1, len(selected)), m.separator()}
+	lines := []string{fmt.Sprintf("CHECKMATE   Full change preview  host %d/%d", min(m.reviewHost, len(selected)-1)+1, len(selected)), m.separator()}
 	lines = append(lines, content[start:end]...)
 	lines = append(lines, m.separator(), fmt.Sprintf("Lines %d-%d of %d   j/k scroll   PgUp/PgDn pages   Tab next host   Esc return", start+1, end, len(content)))
 	return m.frame(lines)
@@ -419,7 +399,10 @@ func (m model) renderDetails(g group) string {
 }
 func (m model) browseSplit(hosts int) (hostRows, evidenceRows int) {
 	// Border, titles, separators, focused line, and the key hint sit outside the host list and the evidence panel.
-	fixed := 15
+	fixed := 16
+	if m.stage == comment {
+		fixed += 4
+	} // prompt, three draft rows and caret instead of browse hints
 	if m.benchmark != "" {
 		fixed++
 	}

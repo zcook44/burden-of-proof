@@ -10,7 +10,7 @@ func TestFullPerHostPreviewAndEmptySelectionGate(t *testing.T) {
 	root := t.TempDir()
 	sample(t, root, "r1", "open")
 	files, _ := checklist.Discover(root)
-	m := newModel(files)
+	m := sizedFixture(files)
 	m = key(m, "e")
 	if m.stage != browse || !strings.Contains(m.View(), "Select at least one") {
 		t.Fatal("empty selection was not gated")
