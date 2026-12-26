@@ -10,6 +10,12 @@ import (
 	"github.com/zcook44/burden-of-proof/cmd/checkmate/internal/checklist"
 )
 
+// Simulate the window-size event delivered by a real terminal.
+func sizedFixture(files []checklist.File) model {
+	m, _ := newModel(files).Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	return m.(model)
+}
+
 func sample(t *testing.T, dir, host, status string) string {
 	t.Helper()
 	d := filepath.Join(dir, host)
@@ -44,7 +50,7 @@ func TestTUIListsAllStatusesAndGroupsHosts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := newModel(files)
+	m := sizedFixture(files)
 	if len(m.groups) != 1 || len(m.groups[0].matches) != 2 {
 		t.Fatalf("grouping: %+v", m.groups)
 	}
@@ -56,7 +62,7 @@ func TestTUICommentAcceptsSpaces(t *testing.T) {
 	root := t.TempDir()
 	sample(t, root, "r1", "open")
 	files, _ := checklist.Discover(root)
-	m := key(key(key(newModel(files), "space"), "e"), "2")
+	m := key(key(key(sizedFixture(files), "space"), "e"), "2")
 	for _, k := range []string{"a", "space", "b"} {
 		m = key(m, k)
 	}
@@ -71,7 +77,7 @@ func TestTUIShowsFullFindingDetails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := key(newModel(files), "v")
+	m := key(sizedFixture(files), "v")
 	if !containsAll(m.View(), "Check and findings", "Required check", "Found on", "host data") {
 		t.Fatal(m.View())
 	}
@@ -84,7 +90,7 @@ func TestTUIEditsOnlySelectedHostAfterConfirmation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := newModel(files)
+	m := sizedFixture(files)
 	m = key(m, "tab")   // focus second host
 	m = key(m, "space") // select only second host
 	m = key(m, "e")

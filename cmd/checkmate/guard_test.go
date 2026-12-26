@@ -16,7 +16,7 @@ func TestBulkOpenToNotAFindingRequiresTypedOverride(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := newModel(files)
+	m := sizedFixture(files)
 	m = key(m, "A")
 	m = key(m, "e")
 	m = key(m, "2")

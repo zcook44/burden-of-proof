@@ -24,7 +24,7 @@ func manyHosts(t *testing.T, n int) model {
 	if err != nil {
 		t.Fatal(err)
 	}
-	next, _ := newModel(files).Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	next, _ := sizedFixture(files).Update(tea.WindowSizeMsg{Width: 80, Height: 24})
 	return next.(model)
 }
 func TestHostListPagesWithoutOverflowAndSelectionPersists(t *testing.T) {

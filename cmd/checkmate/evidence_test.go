@@ -34,7 +34,7 @@ func TestBrowseShowsRequiredCheckAndDistinctFindings(t *testing.T) {
 	if files[0].Rules[0].Check == "" {
 		t.Fatal("check text was not loaded")
 	}
-	m := key(newModel(files), "A")
+	m := key(sizedFixture(files), "A")
 	view := m.View()
 	if !containsAll(view, "Required check", "login block-for 300 attempts 3 within 60", "Found configurations differ (2)", "sw1", "sw2", "192.0.2.3", "shutdown") {
 		t.Fatal(view)
@@ -61,7 +61,7 @@ func TestIdenticalFindingsStayOneBlock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	view := key(newModel(files), "A").View()
+	view := key(sizedFixture(files), "A").View()
 	if !containsAll(view, "Found on sw1, sw2", "login block-for 300") || containsAll(view, "Found configurations differ") {
 		t.Fatal(view)
 	}

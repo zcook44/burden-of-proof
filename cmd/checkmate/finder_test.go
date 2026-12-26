@@ -15,7 +15,7 @@ func TestFinderAcceptsHighlightedStigAndEscRestoresQuery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := newModel(files)
+	m := sizedFixture(files)
 	m.query = "V-"
 	m = key(m, "/")
 	m = key(m, "9")
@@ -42,7 +42,7 @@ func TestHostFinderAndEscDoesNotQuit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := newModel(files)
+	m := sizedFixture(files)
 	m.message = "Updated 1 checklist(s) in place"
 	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEsc})
 	m = next.(model)
@@ -60,7 +60,7 @@ func TestHostFinderAndEscDoesNotQuit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m = key(newModel(files), "h")
+	m = key(sizedFixture(files), "h")
 	if !strings.Contains(m.View(), "Host search") || !strings.Contains(m.View(), "> _") {
 		t.Fatal(m.View())
 	}

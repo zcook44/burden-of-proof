@@ -279,79 +279,88 @@ func presentList(ids map[string]bool) string {
 // Edit replaces exactly one rule's status and comment in its selected checklist.
 // A changed file is refused; a temporary sibling is fsynced and renamed over it.
 func Edit(f File, index int, status, comment string) error {
+	_, err := EditWithReceipt(f, index, status, comment)
+	return err
+}
+
+// EditWithReceipt returns the replacement digest iff rename succeeded, even if
+// syncing the directory subsequently fails. A receipt is not a durability guarantee.
+func EditWithReceipt(f File, index int, status, comment string) (*[32]byte, error) {
 	if !statuses[status] {
-		return fmt.Errorf("invalid CKLB status %q", status)
+		return nil, fmt.Errorf("invalid CKLB status %q", status)
 	}
 	if strings.TrimSpace(comment) == "" {
-		return errors.New("comment must not be empty")
+		return nil, errors.New("comment must not be empty")
 	}
 	if index < 0 || index >= len(f.Rules) {
-		return errors.New("rule index out of bounds")
+		return nil, errors.New("rule index out of bounds")
 	}
 	data, err := os.ReadFile(f.Path)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if sha256.Sum256(data) != f.Digest {
-		return fmt.Errorf("%s: checklist changed since load", f.Path)
+		return nil, fmt.Errorf("%s: checklist changed since load", f.Path)
 	}
 	info, err := regular(f.Path)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var doc map[string]any
 	if err := json.Unmarshal(data, &doc); err != nil {
-		return err
+		return nil, err
 	}
 	r := f.Rules[index]
 	row := doc["stigs"].([]any)[r.StigIndex].(map[string]any)["rules"].([]any)[r.RuleIndex].(map[string]any)
 	if text(row, "group_id") != r.ID || text(row, "rule_id") != r.RuleID {
-		return errors.New("selected rule identity changed")
+		return nil, errors.New("selected rule identity changed")
 	}
 	row["status"], row["comments"] = status, comment
 	updated, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	updated = append(updated, '\n')
 	tmp, err := os.CreateTemp(filepath.Dir(f.Path), ".checkmate-*")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer os.Remove(tmp.Name())
 	defer tmp.Close()
 	if err = tmp.Chmod(info.Mode().Perm()); err != nil {
-		return err
+		return nil, err
 	}
 	if _, err = tmp.Write(updated); err != nil {
-		return err
+		return nil, err
 	}
 	if err = tmp.Sync(); err != nil {
-		return err
+		return nil, err
 	}
 	if err = tmp.Close(); err != nil {
-		return err
+		return nil, err
 	}
 	current, err := os.ReadFile(f.Path)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if sha256.Sum256(current) != f.Digest {
-		return fmt.Errorf("%s: checklist changed during edit", f.Path)
+		return nil, fmt.Errorf("%s: checklist changed during edit", f.Path)
 	}
 	if _, err = regular(f.Path); err != nil {
-		return err
+		return nil, err
 	}
 	if err = os.Rename(tmp.Name(), f.Path); err != nil {
-		return err
+		return nil, err
 	}
+	digest := sha256.Sum256(updated)
 	dir, err := os.Open(filepath.Dir(f.Path))
 	if err == nil {
 		defer dir.Close()
-		if err = dir.Sync(); err != nil {
-			return fmt.Errorf("rename succeeded but directory sync failed: %w", err)
-		}
+		err = dir.Sync()
 	}
-	return nil
+	if err != nil {
+		return &digest, fmt.Errorf("rename succeeded but directory sync failed: %w", err)
+	}
+	return &digest, nil
 }
 func Same(a, b []byte) bool { return bytes.Equal(a, b) }
