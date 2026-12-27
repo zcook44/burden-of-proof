@@ -305,8 +305,9 @@ var (
 		defer dir.Close()
 		return dir.Sync()
 	}
-	chown    = (*os.File).Chown
-	getxattr = unix.Getxattr
+	chown        = (*os.File).Chown
+	getxattr     = unix.Getxattr
+	fremovexattr = unix.Fremovexattr
 )
 
 // EditWithReceipt returns a receipt iff rename succeeded, even if syncing the
@@ -500,6 +501,9 @@ func stage(path string, data []byte, info os.FileInfo) (name, note string, err e
 // editor cannot keep another user's ownership. If the group is lost, its access
 // is dropped rather than handed to the editor's own group.
 func copyAccess(tmp *os.File, path string, info os.FileInfo) (note string, err error) {
+	if err := clearACL(tmp, path); err != nil {
+		return "", err
+	}
 	staged, err := tmp.Stat()
 	if err != nil {
 		return "", err
@@ -526,6 +530,15 @@ func copyAccess(tmp *os.File, path string, info os.FileInfo) (note string, err e
 		return note, nil
 	}
 	return note, copyACL(tmp, path)
+}
+
+func clearACL(tmp *os.File, path string) error {
+	const name = "system.posix_acl_access"
+	err := fremovexattr(int(tmp.Fd()), name)
+	if err == nil || errors.Is(err, unix.ENODATA) || errors.Is(err, unix.ENOTSUP) || errors.Is(err, unix.ENOSYS) {
+		return nil
+	}
+	return fmt.Errorf("%s: clear inherited ACL: %w", path, err)
 }
 
 func copyACL(tmp *os.File, path string) error {

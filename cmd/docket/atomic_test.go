@@ -194,3 +194,32 @@ func TestPrivateReplaceLocksAndRefusesLinks(t *testing.T) {
 	}
 	noStaged(t, dir)
 }
+
+func TestRunMappedRejectsSkippedExistingOutput(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	scan := filepath.Join(dir, "scan.xml")
+	benchmark := filepath.Join(dir, "official.xml")
+	out := filepath.Join(dir, "report.json")
+	s := `<Benchmark xmlns="http://checklists.nist.gov/xccdf/1.2" id="xccdf_org.ssgproject.content_benchmark_RHEL-9"><Group id="g"><Rule id="ssg_a"><reference href="https://www.cyber.mil/stigs/srg-stig-tools#vulnerability_id">V-100</reference></Rule></Group><TestResult><target>node.example.test</target><profile idref="xccdf_org.ssgproject.content_profile_stig"/><rule-result idref="ssg_a"><result>pass</result></rule-result></TestResult></Benchmark>`
+	d := `<Benchmark xmlns="http://checklists.nist.gov/xccdf/1.1" id="RHEL_9_STIG"><title>RHEL 9 STIG</title><version>2</version><Group id="V-100"><Rule id="SV-100r2_rule" severity="high"/></Group></Benchmark>`
+	if err := os.WriteFile(scan, []byte(s), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(benchmark, []byte(d), 0600); err != nil {
+		t.Fatal(err)
+	}
+	prev := writeMappedOutput
+	defer func() { writeMappedOutput = prev }()
+	// Simulate another concurrent docket process publishing identical bytes after Lstat.
+	writeMappedOutput = func(path string, body []byte) (bool, error) {
+		return true, nil
+	}
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"reconcile", "--scan", scan, "--benchmark", benchmark, "--out", out}, &stdout, &stderr)
+	if code != 2 || !strings.Contains(stderr.String(), "output must not exist") {
+		t.Fatalf("expected exit 2 with output must not exist, got code=%d stderr=%q", code, stderr.String())
+	}
+}

@@ -3,6 +3,7 @@ package main
 import (
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -73,9 +74,13 @@ type model struct {
 	target, note, query, hostQuery, message, ack string
 	width                                        int
 	// Optional per-model fault injection; it cannot turn a failed check into success.
-	beforeIO  func(operation, path string) error
-	written   replacement // active only while reconciling a successful rename
-	undurable []string    // replaced files whose directory sync failed; kept until exit
+	beforeIO   func(operation, path string) error
+	editFn     func(checklist.File, int, string, string) (*checklist.Receipt, error)
+	written    replacement // active only while reconciling a successful rename
+	batchGroup int         // stable index into groups for the active/last batch
+	hasBatch   bool        // true while a batch is active, interrupted, or awaiting reconciliation
+	batchNotes string      // accumulated ownership/group warnings for the active batch
+	undurable  []string    // replaced files whose directory sync failed; kept until exit
 	interrupt func() bool // reports a hangup or termination request
 	settle    time.Duration
 	lastKey   time.Time // latest input seen by the confirmation or OVERRIDE panel
@@ -220,9 +225,14 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case "r":
 				if err := m.reloadWritten(); err != nil {
 					m.message = err.Error()
+					if m.batchNotes != "" {
+						m.message += "." + m.batchNotes
+					}
 				} else {
 					m.stage = browse
-					m.message = "Reload verified; " + m.pendingText() + ". No writes retried."
+					m.message = "Reload verified; " + m.pendingText() + ". No writes retried." + m.batchNotes
+					m.batchNotes = ""
+					m.hasBatch = false
 					m.clamp()
 				}
 			}
@@ -278,7 +288,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			now := time.Now()
 			early := now.Sub(m.lastKey) < m.settle
 			m.lastKey = now
-			if early && msg.Type == tea.KeyRunes {
+			if early && msg.Type == tea.KeyRunes && (k == "y" || k == "Y") {
 				m.message = "Ignored input that arrived too quickly. Pause, then press the key again."
 				return m, nil
 			}
@@ -332,8 +342,8 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.ack = trimLast(m.ack)
 				return m, nil
 			}
-			// The whole token in one event was pasted, not typed.
-			if msg.Paste || len(msg.Runes) >= len(overrideToken) {
+			// Multi-rune events come from a paste rather than single-key typing.
+			if msg.Paste || len(msg.Runes) > 1 {
 				m.message = "Paste ignored. Type OVERRIDE."
 				return m, nil
 			}
@@ -682,7 +692,8 @@ func (m *model) apply() {
 		m.stage = browse
 		return
 	}
-	g := &m.groups[visible[m.cursor]]
+	groupIdx := visible[m.cursor]
+	g := &m.groups[groupIdx]
 	for _, ref := range g.matches {
 		if !ref.selected {
 			continue
@@ -693,6 +704,9 @@ func (m *model) apply() {
 			return
 		}
 	}
+	m.batchGroup = groupIdx
+	m.hasBatch = true
+	m.batchNotes = ""
 	pending := m.selectedCount()
 	changed := 0
 	notes := ""
@@ -704,6 +718,9 @@ func (m *model) apply() {
 		f := m.files[ref.file]
 		if m.interrupt != nil && m.interrupt() {
 			m.message = fmt.Sprintf("Interrupted between files: %d updated, %s", changed, m.pendingText())
+			if notes != "" {
+				m.message += "." + notes
+			}
 			m.stage = browse
 			return
 		}
@@ -713,10 +730,17 @@ func (m *model) apply() {
 			err = m.beforeIO("edit", f.Path)
 		}
 		if err == nil {
-			receipt, err = checklist.EditWithReceipt(f, ref.rule, m.target, m.note)
+			edit := checklist.EditWithReceipt
+			if m.editFn != nil {
+				edit = m.editFn
+			}
+			receipt, err = edit(f, ref.rule, m.target, m.note)
 		}
 		if receipt == nil {
 			m.message = fmt.Sprintf("Stopped: %d updated, %s: %v", changed, m.pendingText(), err)
+			if notes != "" {
+				m.message += "." + notes
+			}
 			m.stage = browse
 			return
 		}
@@ -726,6 +750,7 @@ func (m *model) apply() {
 		m.written = replacement{file: ref.file, digest: receipt.Digest, pending: pending}
 		if receipt.Note != "" {
 			notes += fmt.Sprintf(" %s: %s.", hostLabel(f.Path), receipt.Note)
+			m.batchNotes = notes
 		}
 		if err == nil && m.beforeIO != nil {
 			err = m.beforeIO("sync", f.Path)
@@ -737,19 +762,48 @@ func (m *model) apply() {
 		}
 		if err != nil {
 			m.message = err.Error()
+			if notes != "" {
+				m.message += "." + notes
+			}
 			m.stage = reconcile
 			return
 		}
 	}
+	m.hasBatch = false
+	m.batchNotes = ""
 	m.message = fmt.Sprintf("Updated %d checklist(s) in place", changed)
 	if notes != "" {
 		m.message += "." + notes
 	}
 	m.stage = browse
 }
+func (m model) pendingRefs() []match {
+	if m.hasBatch && m.batchGroup >= 0 && m.batchGroup < len(m.groups) {
+		out := []match{}
+		for _, ref := range m.groups[m.batchGroup].matches {
+			if ref.selected {
+				out = append(out, ref)
+			}
+		}
+		return out
+	}
+	return m.selectedRefs()
+}
+func (m model) pendingBatchPaths() []string {
+	if !m.hasBatch || m.batchGroup < 0 || m.batchGroup >= len(m.groups) {
+		return nil
+	}
+	out := []string{}
+	for _, ref := range m.groups[m.batchGroup].matches {
+		if ref.selected {
+			out = append(out, m.files[ref.file].Path)
+		}
+	}
+	return out
+}
 func (m model) pendingHosts() []string {
 	hosts := []string{}
-	for _, ref := range m.selectedRefs() {
+	for _, ref := range m.pendingRefs() {
 		hosts = append(hosts, safe(hostLabel(m.files[ref.file].Path)))
 	}
 	return hosts
@@ -870,9 +924,10 @@ func runEditor(m model) int {
 		}
 	}
 	if interrupted.Load() {
-		fmt.Fprintln(os.Stderr, "checkmate: stopped by a signal")
-		if ok && last.message != "" {
-			fmt.Fprintln(os.Stderr, safe(last.message))
+		if ok {
+			reportSignalExit(os.Stderr, last)
+		} else {
+			fmt.Fprintln(os.Stderr, "checkmate: stopped by a signal")
 		}
 		return 1
 	}
@@ -881,6 +936,18 @@ func runEditor(m model) int {
 		return 1
 	}
 	return 0
+}
+func reportSignalExit(w io.Writer, last model) {
+	fmt.Fprintln(w, "checkmate: stopped by a signal")
+	if last.message != "" {
+		fmt.Fprintln(w, safe(last.message))
+	}
+	if paths := last.pendingBatchPaths(); len(paths) > 0 {
+		fmt.Fprintf(w, "Pending checklists (%d):\n", len(paths))
+		for _, path := range paths {
+			fmt.Fprintf(w, "  %s\n", safe(path))
+		}
+	}
 }
 func max(a, b int) int {
 	if a > b {

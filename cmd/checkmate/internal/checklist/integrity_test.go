@@ -346,3 +346,63 @@ func TestPublishNewNeverReplaces(t *testing.T) {
 		})
 	}
 }
+
+func TestStageClearsInheritedACL(t *testing.T) {
+	root := t.TempDir()
+	path := fixture(t, root, "one.cklb", "open")
+	if err := os.Chmod(path, 0640); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prevRemove, prevGet := fremovexattr, getxattr
+	defer func() {
+		fremovexattr = prevRemove
+		getxattr = prevGet
+	}()
+	var order []string
+	fremovexattr = func(_ int, attr string) error {
+		if attr != "system.posix_acl_access" {
+			t.Fatalf("unexpected xattr name: %q", attr)
+		}
+		order = append(order, "remove")
+		return nil
+	}
+	getxattr = func(_ string, _ string, _ []byte) (int, error) {
+		order = append(order, "get")
+		return -1, syscall.ENODATA
+	}
+	staged, _, err := stage(path, []byte("x"), info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(staged)
+	if len(order) != 2 || order[0] != "remove" || order[1] != "get" {
+		t.Fatalf("expected clearACL before copyACL, got %v", order)
+	}
+	for _, tc := range []struct {
+		err  error
+		fail bool
+	}{
+		{nil, false},
+		{syscall.ENODATA, false},
+		{syscall.ENOTSUP, false},
+		{syscall.ENOSYS, false},
+		{syscall.EIO, true},
+		{syscall.EACCES, true},
+	} {
+		fremovexattr = func(int, string) error { return tc.err }
+		f, err := os.CreateTemp(root, "acl-*.tmp")
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = clearACL(f, "x.cklb")
+		f.Close()
+		os.Remove(f.Name())
+		if (err != nil) != tc.fail || (tc.fail && !errors.Is(err, tc.err)) {
+			t.Fatalf("clearACL(%v): got %v", tc.err, err)
+		}
+	}
+}

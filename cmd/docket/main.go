@@ -274,13 +274,24 @@ func runMapped(args []string, asDraft bool, out, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "docket: output must not exist: %s\n", *outPath)
 		return 2
 	}
-	if _, err := writeBatchResult(*outPath, body); err != nil {
+	skipped, err := writeMappedOutput(*outPath, body)
+	if err != nil {
 		fmt.Fprintf(stderr, "docket: %v\n", err)
 		return 2
 	}
+	if skipped {
+		fmt.Fprintf(stderr, "docket: output must not exist: %s\n", *outPath)
+		return 2
+	}
 	if provenance != nil {
-		if _, err := writeBatchResult(*outPath+".provenance.json", provenance); err != nil {
+		provPath := *outPath + ".provenance.json"
+		provSkipped, err := writeMappedOutput(provPath, provenance)
+		if err != nil {
 			fmt.Fprintf(stderr, "docket: provenance sidecar failed: %v (checklist retained for safe inspection)\n", err)
+			return 2
+		}
+		if provSkipped {
+			fmt.Fprintf(stderr, "docket: provenance sidecar must not exist: %s (checklist retained for safe inspection)\n", provPath)
 			return 2
 		}
 	}
@@ -295,5 +306,7 @@ func runMapped(args []string, asDraft bool, out, stderr io.Writer) int {
 	}
 	return 0
 }
+
+var writeMappedOutput = writeBatchResult
 
 func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr)) }

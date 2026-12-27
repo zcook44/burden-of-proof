@@ -19,6 +19,11 @@ var ErrBusy = errors.New("another checkmate or docket process is writing in this
 
 const retry = 20 * time.Millisecond
 
+var (
+	lockChown   = (*os.File).Chown
+	lockDirInfo = os.Stat
+)
+
 // Acquire takes the exclusive lock for dir, waiting at most wait.
 // The kernel drops the lock if the process dies.
 func Acquire(dir string, wait time.Duration) (release func(), err error) {
@@ -68,7 +73,7 @@ func open(dir, path string) (*os.File, error) {
 }
 
 func create(dir, path string) (*os.File, error) {
-	info, err := os.Stat(dir)
+	info, err := lockDirInfo(dir)
 	if err != nil {
 		return nil, err
 	}
@@ -80,7 +85,21 @@ func create(dir, path string) (*os.File, error) {
 		return nil, err
 	}
 	// Whoever may write in the directory must be able to open its lock.
-	if err := f.Chmod(0600 | info.Mode().Perm()&0066); err != nil {
+	mode := 0600 | info.Mode().Perm()&0066
+	if dirStat, ok := info.Sys().(*syscall.Stat_t); ok {
+		if fInfo, statErr := f.Stat(); statErr == nil {
+			if fStat, ok := fInfo.Sys().(*syscall.Stat_t); ok && fStat.Gid != dirStat.Gid {
+				if chownErr := lockChown(f, -1, int(dirStat.Gid)); chownErr != nil {
+					if !errors.Is(chownErr, syscall.EPERM) && !errors.Is(chownErr, syscall.EOPNOTSUPP) && !errors.Is(chownErr, syscall.ENOSYS) {
+						f.Close()
+						return nil, chownErr
+					}
+					mode &^= 0060
+				}
+			}
+		}
+	}
+	if err := f.Chmod(mode); err != nil {
 		f.Close()
 		return nil, err
 	}
