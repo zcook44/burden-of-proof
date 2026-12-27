@@ -25,3 +25,5 @@ lab_results/
 examples/cisco-synthetic/review/
 # Local Go build output; rebuild from source instead of committing executables.
 dist/
+*.cklb.bak
+.checkmate.lock

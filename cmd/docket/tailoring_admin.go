@@ -77,7 +77,7 @@ func runTailoringRehash(args []string, out, stderr io.Writer) int {
 		if *dryRun {
 			continue
 		}
-		if err := writePrivateReplace(path, updated); err != nil {
+		if err := writePrivateReplace(path, data, updated); err != nil {
 			fmt.Fprintf(stderr, "tailoring rehash: %s: %v\n", path, err)
 			return 2
 		}
@@ -150,7 +150,7 @@ func runTailoringMigrate(args []string, out, stderr io.Writer) int {
 		if *dryRun {
 			return nil
 		}
-		return writePrivateReplace(path, next)
+		return writePrivateReplace(path, data, next)
 	}
 	entries, err := os.ReadDir(*libraryRoot)
 	if err != nil {
@@ -187,29 +187,4 @@ func runTailoringMigrate(args []string, out, stderr io.Writer) int {
 		fmt.Fprintf(out, "MIGRATE files=%d\n", rewritten)
 	}
 	return 0
-}
-
-func writePrivateReplace(path string, body []byte) error {
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, body, 0600); err != nil {
-		return err
-	}
-	if err := os.Chmod(tmp, 0600); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	info, err := os.Lstat(path)
-	if err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		os.Remove(tmp)
-		return fmt.Errorf("%s is a symlink", path)
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	return os.Chmod(path, 0600)
 }

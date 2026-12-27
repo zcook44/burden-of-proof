@@ -7,11 +7,19 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
+	"syscall"
+	"time"
+	"unicode/utf8"
+
+	"github.com/zcook44/burden-of-proof/internal/dirlock"
+	"golang.org/x/sys/unix"
 )
 
 var statuses = map[string]bool{"open": true, "not_reviewed": true, "not_a_finding": true, "not_applicable": true}
@@ -26,6 +34,7 @@ type File struct {
 	Rules  []Rule
 	Data   []byte
 	Digest [32]byte
+	Scope  string // benchmark that discovery matched; empty for any
 }
 
 func (r Rule) Key() string {
@@ -96,17 +105,11 @@ func Load(path string) (File, error) {
 }
 
 // Preflight verifies the selected bytes and the ability to stage a replacement.
-// Edit repeats the hash check immediately before writing.
+// Edit repeats these checks under the directory lock before writing.
 func Preflight(f File, schema *Schema) error {
-	if _, err := regular(f.Path); err != nil {
-		return err
-	}
-	data, err := os.ReadFile(f.Path)
+	data, _, err := verify(f)
 	if err != nil {
 		return err
-	}
-	if sha256.Sum256(data) != f.Digest {
-		return fmt.Errorf("%s: checklist changed since load", f.Path)
 	}
 	if schema != nil {
 		if err := schema.Validate(data); err != nil {
@@ -220,6 +223,7 @@ func discover(root, benchmark string) ([]File, error) {
 		if err != nil {
 			return nil, err
 		}
+		f.Scope = benchmark
 		if benchmark != "" {
 			kept := make([]Rule, 0, len(f.Rules))
 			for _, rule := range f.Rules {
@@ -283,32 +287,58 @@ func Edit(f File, index int, status, comment string) error {
 	return err
 }
 
-// EditWithReceipt returns the replacement digest iff rename succeeded, even if
-// syncing the directory subsequently fails. A receipt is not a durability guarantee.
-func EditWithReceipt(f File, index int, status, comment string) (*[32]byte, error) {
+// Receipt records a completed replacement.
+type Receipt struct {
+	Digest [32]byte
+	Note   string // ownership that could not be kept, if any
+}
+
+const lockWait = 5 * time.Second
+
+// Replaced by tests to exercise failures a real filesystem rarely produces.
+var (
+	syncDir = func(path string) error {
+		dir, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer dir.Close()
+		return dir.Sync()
+	}
+	chown        = (*os.File).Chown
+	getxattr     = unix.Getxattr
+	fremovexattr = unix.Fremovexattr
+)
+
+// EditWithReceipt returns a receipt iff rename succeeded, even if syncing the
+// directory subsequently fails. A receipt is not a durability guarantee.
+// The directory lock is held from the first read through the directory sync.
+func EditWithReceipt(f File, index int, status, comment string) (*Receipt, error) {
 	if !statuses[status] {
 		return nil, fmt.Errorf("invalid CKLB status %q", status)
 	}
 	if strings.TrimSpace(comment) == "" {
 		return nil, errors.New("comment must not be empty")
 	}
+	if !utf8.ValidString(comment) {
+		return nil, errors.New("comment is not valid UTF-8")
+	}
 	if index < 0 || index >= len(f.Rules) {
 		return nil, errors.New("rule index out of bounds")
 	}
-	data, err := os.ReadFile(f.Path)
+	dir := filepath.Dir(f.Path)
+	release, err := dirlock.Acquire(dir, lockWait)
 	if err != nil {
 		return nil, err
 	}
-	if sha256.Sum256(data) != f.Digest {
-		return nil, fmt.Errorf("%s: checklist changed since load", f.Path)
-	}
-	info, err := regular(f.Path)
+	defer release()
+	data, info, err := verify(f)
 	if err != nil {
 		return nil, err
 	}
-	var doc map[string]any
-	if err := json.Unmarshal(data, &doc); err != nil {
-		return nil, err
+	doc, err := decode(data)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", f.Path, err)
 	}
 	r := f.Rules[index]
 	row := doc["stigs"].([]any)[r.StigIndex].(map[string]any)["rules"].([]any)[r.RuleIndex].(map[string]any)
@@ -316,51 +346,220 @@ func EditWithReceipt(f File, index int, status, comment string) (*[32]byte, erro
 		return nil, errors.New("selected rule identity changed")
 	}
 	row["status"], row["comments"] = status, comment
-	updated, err := json.MarshalIndent(doc, "", "  ")
+	updated, err := encode(doc)
 	if err != nil {
 		return nil, err
 	}
-	updated = append(updated, '\n')
-	tmp, err := os.CreateTemp(filepath.Dir(f.Path), ".checkmate-*")
+	replacement, note, err := stage(f.Path, updated, info)
 	if err != nil {
 		return nil, err
 	}
-	defer os.Remove(tmp.Name())
-	defer tmp.Close()
-	if err = tmp.Chmod(info.Mode().Perm()); err != nil {
+	defer os.Remove(replacement)
+	backup, _, err := stage(f.Path, data, info)
+	if err != nil {
+		return nil, fmt.Errorf("stage backup: %w", err)
+	}
+	defer os.Remove(backup)
+	// Writers that ignore the lock can still change the directory while we stage.
+	if _, _, err := verify(f); err != nil {
 		return nil, err
 	}
-	if _, err = tmp.Write(updated); err != nil {
+	if err := os.Rename(backup, BackupPath(f.Path)); err != nil {
+		return nil, fmt.Errorf("write backup: %w", err)
+	}
+	if err := os.Rename(replacement, f.Path); err != nil {
 		return nil, err
+	}
+	receipt := &Receipt{Digest: sha256.Sum256(updated), Note: note}
+	if err := syncDir(dir); err != nil {
+		return receipt, fmt.Errorf("rename succeeded but directory sync failed: %w", err)
+	}
+	return receipt, nil
+}
+
+// BackupPath names the copy of the bytes that the latest edit replaced.
+// Its extension keeps it out of checklist discovery.
+func BackupPath(path string) string { return path + ".bak" }
+
+// verify returns the current bytes only while f is unchanged, is still the
+// checklist discovery would choose, and can be rewritten without losing data.
+func verify(f File) ([]byte, os.FileInfo, error) {
+	info, err := regular(f.Path)
+	if err != nil {
+		return nil, nil, err
+	}
+	data, err := os.ReadFile(f.Path)
+	if err != nil {
+		return nil, nil, err
+	}
+	if sha256.Sum256(data) != f.Digest {
+		return nil, nil, fmt.Errorf("%s: checklist changed since load", f.Path)
+	}
+	if !utf8.Valid(data) {
+		return nil, nil, fmt.Errorf("%s: invalid UTF-8; rewriting would alter other fields", f.Path)
+	}
+	if _, err := regular(BackupPath(f.Path)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, nil, err
+	}
+	newest, err := newestIn(filepath.Dir(f.Path), f.Scope)
+	if err != nil {
+		return nil, nil, err
+	}
+	if newest.tie != "" {
+		return nil, nil, fmt.Errorf("%s: newest CKLB timestamp tie (%s and %s)", filepath.Dir(f.Path), newest.path, newest.tie)
+	}
+	if filepath.Base(newest.path) != filepath.Base(f.Path) {
+		return nil, nil, fmt.Errorf("%s: newer checklist %s appeared since load; restart checkmate to review it", f.Path, filepath.Base(newest.path))
+	}
+	return data, info, nil
+}
+
+// newestIn repeats discovery's choice for one directory.
+func newestIn(dir, scope string) (candidate, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return candidate{}, err
+	}
+	var best candidate
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.EqualFold(filepath.Ext(entry.Name()), ".cklb") {
+			continue
+		}
+		path := filepath.Join(dir, entry.Name())
+		info, err := regular(path)
+		if err != nil {
+			return candidate{}, err
+		}
+		if scope != "" {
+			ids, err := stigIDs(path)
+			if err != nil {
+				return candidate{}, err
+			}
+			if !slices.Contains(ids, scope) {
+				continue
+			}
+		}
+		stamp := info.ModTime().UnixNano()
+		if best.path == "" || stamp > best.stamp {
+			best = candidate{path: path, stamp: stamp}
+		} else if stamp == best.stamp {
+			best.tie = path
+		}
+	}
+	return best, nil
+}
+
+// decode keeps numbers as written; float64 would round large integers.
+func decode(data []byte) (map[string]any, error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	var doc map[string]any
+	if err := dec.Decode(&doc); err != nil {
+		return nil, err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, errors.New("data after the JSON document")
+	}
+	return doc, nil
+}
+
+// encode leaves <, > and & readable instead of escaping them for HTML.
+func encode(doc map[string]any) ([]byte, error) {
+	var out bytes.Buffer
+	enc := json.NewEncoder(&out)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	err := enc.Encode(doc)
+	return out.Bytes(), err
+}
+
+// stage writes a synced temporary sibling of path that carries info's access.
+func stage(path string, data []byte, info os.FileInfo) (name, note string, err error) {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".checkmate-*")
+	if err != nil {
+		return "", "", err
+	}
+	defer func() {
+		tmp.Close()
+		if err != nil {
+			os.Remove(tmp.Name())
+		}
+	}()
+	if note, err = copyAccess(tmp, path, info); err != nil {
+		return "", "", err
+	}
+	if _, err = tmp.Write(data); err != nil {
+		return "", "", err
 	}
 	if err = tmp.Sync(); err != nil {
-		return nil, err
+		return "", "", err
 	}
-	if err = tmp.Close(); err != nil {
-		return nil, err
+	return tmp.Name(), note, tmp.Close()
+}
+
+// copyAccess gives tmp the owner, group, mode and ACL of path. An unprivileged
+// editor cannot keep another user's ownership. If the group is lost, its access
+// is dropped rather than handed to the editor's own group.
+func copyAccess(tmp *os.File, path string, info os.FileInfo) (note string, err error) {
+	if err := clearACL(tmp, path); err != nil {
+		return "", err
 	}
-	current, err := os.ReadFile(f.Path)
+	staged, err := tmp.Stat()
 	if err != nil {
-		return nil, err
+		return "", err
 	}
-	if sha256.Sum256(current) != f.Digest {
-		return nil, fmt.Errorf("%s: checklist changed during edit", f.Path)
+	want, ok := info.Sys().(*syscall.Stat_t)
+	have, ok2 := staged.Sys().(*syscall.Stat_t)
+	if !ok || !ok2 {
+		return "", fmt.Errorf("%s: cannot read file ownership", path)
 	}
-	if _, err = regular(f.Path); err != nil {
-		return nil, err
+	mode, groupKept := info.Mode().Perm(), true
+	if (have.Uid != want.Uid || have.Gid != want.Gid) && chown(tmp, int(want.Uid), int(want.Gid)) != nil {
+		if have.Gid != want.Gid && chown(tmp, -1, int(want.Gid)) != nil {
+			groupKept = false
+			mode &^= 0070
+			note = fmt.Sprintf("group %d could not be kept, so group access was removed", want.Gid)
+		} else {
+			note = fmt.Sprintf("owner %d could not be kept", want.Uid)
+		}
 	}
-	if err = os.Rename(tmp.Name(), f.Path); err != nil {
-		return nil, err
+	if err := tmp.Chmod(mode); err != nil {
+		return "", err
 	}
-	digest := sha256.Sum256(updated)
-	dir, err := os.Open(filepath.Dir(f.Path))
-	if err == nil {
-		defer dir.Close()
-		err = dir.Sync()
+	if !groupKept {
+		return note, nil
+	}
+	return note, copyACL(tmp, path)
+}
+
+func clearACL(tmp *os.File, path string) error {
+	const name = "system.posix_acl_access"
+	err := fremovexattr(int(tmp.Fd()), name)
+	if err == nil || errors.Is(err, unix.ENODATA) || errors.Is(err, unix.ENOTSUP) || errors.Is(err, unix.ENOSYS) {
+		return nil
+	}
+	return fmt.Errorf("%s: clear inherited ACL: %w", path, err)
+}
+
+func copyACL(tmp *os.File, path string) error {
+	const name = "system.posix_acl_access"
+	size, err := getxattr(path, name, nil)
+	if errors.Is(err, unix.ENODATA) || errors.Is(err, unix.ENOTSUP) {
+		return nil // No ACL, or a filesystem without them.
 	}
 	if err != nil {
-		return &digest, fmt.Errorf("rename succeeded but directory sync failed: %w", err)
+		return fmt.Errorf("%s: read ACL: %w", path, err)
 	}
-	return &digest, nil
+	if size == 0 {
+		return nil
+	}
+	acl := make([]byte, size)
+	if size, err = getxattr(path, name, acl); err != nil {
+		return fmt.Errorf("%s: read ACL: %w", path, err)
+	}
+	if err := unix.Fsetxattr(int(tmp.Fd()), name, acl[:size], 0); err != nil {
+		return fmt.Errorf("%s: keep ACL: %w", path, err)
+	}
+	return nil
 }
 func Same(a, b []byte) bool { return bytes.Equal(a, b) }

@@ -25,7 +25,7 @@ _checkmate_complete() {
   cur=${COMP_WORDS[COMP_CWORD]}
   prev=${COMP_WORDS[COMP_CWORD-1]}
   if [[ $cur == -* ]]; then
-    COMPREPLY=($(compgen -W "--root --benchmark --list --validate --schema --export-tailoring" -- "$cur"))
+    COMPREPLY=($(compgen -W "--root --benchmark --list --validate --schema --export-tailoring --version" -- "$cur"))
     return
   fi
   case $prev in

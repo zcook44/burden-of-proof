@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/zcook44/burden-of-proof/internal/tailoring"
+	"golang.org/x/sys/unix"
 )
 
 // TailoringEntry is one rule in a docket tailoring file.
@@ -162,23 +163,102 @@ func WriteTailoringExports(dir string, sets []TailoringFile) ([]WrittenTailoring
 		}
 	}
 
+	// Stage every file before publishing any, so a full disk leaves nothing behind.
+	staged := make([]string, len(sets))
+	defer func() {
+		for _, name := range staged {
+			if name != "" {
+				os.Remove(name)
+			}
+		}
+	}()
+	for i, tf := range sets {
+		if staged[i], err = stageExport(dir, FormatTailoringYAML(tf)); err != nil {
+			return nil, err
+		}
+	}
 	written := make([]WrittenTailoring, 0, len(sets))
 	for i, tf := range sets {
-		f, err := os.OpenFile(paths[i], os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-		if err != nil {
+		if err := publishNew(staged[i], paths[i]); err != nil {
 			return written, err
-		}
-		_, werr := f.WriteString(FormatTailoringYAML(tf))
-		cerr := f.Close()
-		if werr != nil {
-			return written, werr
-		}
-		if cerr != nil {
-			return written, cerr
 		}
 		written = append(written, WrittenTailoring{Path: paths[i], Benchmark: tf.Benchmark, Release: tf.Release, Count: len(tf.Entries)})
 	}
-	return written, nil
+	return written, syncDir(dir)
+}
+
+func stageExport(dir, body string) (string, error) {
+	f, err := os.CreateTemp(dir, ".checkmate-*")
+	if err != nil {
+		return "", err
+	}
+	_, err = f.WriteString(body)
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		os.Remove(f.Name())
+		return "", err
+	}
+	return f.Name(), nil
+}
+
+// Replaced by tests to act like filesystems without these calls.
+var (
+	hardLink  = os.Link
+	renameNew = func(from, to string) error {
+		return unix.Renameat2(unix.AT_FDCWD, from, unix.AT_FDCWD, to, unix.RENAME_NOREPLACE)
+	}
+)
+
+// publishNew gives staged its final name. The kernel refuses an existing name at
+// every step, so a file created meanwhile is never replaced.
+func publishNew(staged, path string) error {
+	err := hardLink(staged, path)
+	if unsupported(err) {
+		err = renameNew(staged, path)
+	}
+	if unsupported(err) {
+		err = copyNew(staged, path)
+	}
+	if errors.Is(err, os.ErrExist) {
+		return fmt.Errorf("%s: refusing to overwrite an existing tailoring file: %w", path, err)
+	}
+	return err
+}
+
+func unsupported(err error) bool {
+	for _, code := range []error{unix.EPERM, unix.ENOTSUP, unix.EXDEV, unix.ENOSYS, unix.EINVAL} {
+		if errors.Is(err, code) {
+			return true
+		}
+	}
+	return false
+}
+
+func copyNew(staged, path string) error {
+	body, err := os.ReadFile(staged)
+	if err != nil {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(body)
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		os.Remove(path)
+	}
+	return err
 }
 
 func tailoringFilename(benchmark string) (string, error) {

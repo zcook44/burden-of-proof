@@ -33,6 +33,10 @@ ceasefire_require_go
 # Fail instead of fetching a compiler or dependency in a disconnected build.
 export GOPROXY=off GOSUMDB=off GOTOOLCHAIN=local GOWORK=off CGO_ENABLED=0
 export GOOS=linux GOARCH=amd64 GOFLAGS=-mod=vendor
+# Stamp the source commit so an archive can be matched to its source.
+commit=$(git -C "$root" rev-parse HEAD 2>/dev/null || echo unknown)
+[[ -z $(git -C "$root" status --porcelain --untracked-files=no 2>/dev/null) ]] || commit+=-dirty
+ldflags="-s -w -X github.com/zcook44/burden-of-proof/internal/buildinfo.Version=$version -X github.com/zcook44/burden-of-proof/internal/buildinfo.Commit=$commit"
 (cd "$root" && go test ./...)
 install -d -m 700 "$output"
 output=$(cd -- "$output" && pwd -P)
@@ -47,8 +51,11 @@ stage=$(mktemp -d "$output/.package.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 package="$stage/$name"
 install -d -m 700 "$package" "$package/bin" "$package/scripts" "$package/templates" "$package/cisco-library" "$package/docs" "$package/docs/snapshots" "$package/contracts" "$package/schemas"
-(cd "$root" && go build -trimpath -ldflags='-s -w' -o "$package/bin/docket" ./cmd/docket)
-(cd "$root" && go build -trimpath -ldflags='-s -w' -o "$package/bin/checkmate" ./cmd/checkmate)
+(cd "$root" && go build -trimpath -ldflags="$ldflags" -o "$package/bin/docket" ./cmd/docket)
+(cd "$root" && go build -trimpath -ldflags="$ldflags" -o "$package/bin/checkmate" ./cmd/checkmate)
+for tool in docket checkmate; do
+  grep -aqF "$commit" "$package/bin/$tool" || { echo "$tool does not carry commit $commit" >&2; exit 1; }
+done
 install -m 755 "$root/scripts/ceasefire-preflight.sh" "$package/scripts/ceasefire-preflight.sh"
 install -m 755 "$root/scripts/install-ceasefire.sh" "$package/scripts/install-ceasefire.sh"
 install -m 644 "$root/scripts/ceasefire-require-go.sh" "$package/scripts/ceasefire-require-go.sh"

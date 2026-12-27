@@ -333,3 +333,43 @@ func TestWriteTailoringExports_RefusesSymlinkAndBadName(t *testing.T) {
 		t.Fatal("empty export accepted")
 	}
 }
+
+// Standalone and embedded Checkmate run this same test, so their exports match.
+func TestExportGolden(t *testing.T) {
+	rule := func(id, status, comment string) Rule {
+		return Rule{Benchmark: "RHEL_9_STIG", Release: "Release: 10", ID: "V-" + id, RuleID: "SV-" + id + "r1_rule", Status: status, Comment: comment}
+	}
+	rules := []Rule{
+		rule("1", "not_a_finding", "XCCDF rule result: pass"),
+		rule("2", "open", "Say \"why\"\nhere"),
+		rule("3", "not_reviewed", "Waiting on the vendor exception"),
+		rule("4", "not_reviewed", ""),
+	}
+	sets := AnalyzeTailoring([]File{{Path: "/a/x.cklb", Rules: rules}, {Path: "/b/x.cklb", Rules: rules}}, true)
+	if len(sets) != 1 {
+		t.Fatalf("%+v", sets)
+	}
+	want := strings.Join([]string{
+		"# RHEL_9_STIG tailoring candidate from checkmate --export-tailoring.",
+		"# Release: 10",
+		"# Schema version 3. benchmark_sha256 is filled by: docket tailoring rehash --library-root <library>",
+		"# Rows are administrator decisions shared by every selected host. Plain scan passes are omitted.",
+		"# An explicit status replaces the next scan for every RHEL_9_STIG host that uses this root file.",
+		"schema_version: 3",
+		"benchmark_id: RHEL_9_STIG",
+		"benchmark_sha256: rehash-me",
+		"rules:",
+		"  - stig_id: V-2",
+		"    sv_id: SV-2r1_rule",
+		"    status: open",
+		"    comment: \"Say \\\"why\\\"\\nhere\"",
+		"  - stig_id: V-3",
+		"    sv_id: SV-3r1_rule",
+		"    status: not_reviewed",
+		"    comment: \"Waiting on the vendor exception\"",
+		"",
+	}, "\n")
+	if got := FormatTailoringYAML(sets[0]); got != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
+	}
+}
