@@ -77,7 +77,7 @@ func runTailoringRehash(args []string, out, stderr io.Writer) int {
 		if *dryRun {
 			continue
 		}
-		if err := writePrivateReplace(path, updated); err != nil {
+		if err := writePrivateReplace(path, data, updated); err != nil {
 			fmt.Fprintf(stderr, "tailoring rehash: %s: %v\n", path, err)
 			return 2
 		}
@@ -150,7 +150,7 @@ func runTailoringMigrate(args []string, out, stderr io.Writer) int {
 		if *dryRun {
 			return nil
 		}
-		return writePrivateReplace(path, next)
+		return writePrivateReplace(path, data, next)
 	}
 	entries, err := os.ReadDir(*libraryRoot)
 	if err != nil {

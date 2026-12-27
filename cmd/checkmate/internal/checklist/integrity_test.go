@@ -293,3 +293,56 @@ func TestLostGroupDropsGroupAccess(t *testing.T) {
 		t.Fatalf("mode %v note %q err %v", staged.Mode(), note, err)
 	}
 }
+
+func TestCopyACLReportsReadErrors(t *testing.T) {
+	previous := getxattr
+	defer func() { getxattr = previous }()
+	for _, test := range []struct {
+		err  error
+		fail bool
+	}{{syscall.ENODATA, false}, {syscall.ENOTSUP, false}, {syscall.EIO, true}, {syscall.EACCES, true}} {
+		getxattr = func(string, string, []byte) (int, error) { return -1, test.err }
+		err := copyACL(nil, "x.cklb")
+		if (err != nil) != test.fail || test.fail && !errors.Is(err, test.err) {
+			t.Fatalf("%v: got %v", test.err, err)
+		}
+	}
+}
+
+func TestPublishNewNeverReplaces(t *testing.T) {
+	link, rename := hardLink, renameNew
+	defer func() { hardLink, renameNew = link, rename }()
+	noLink := func(string, string) error { return &os.LinkError{Op: "link", Err: syscall.EPERM} }
+	noRename := func(string, string) error { return syscall.EINVAL }
+	for _, test := range []struct {
+		name         string
+		link, rename func(string, string) error
+	}{{"link", link, rename}, {"rename", noLink, rename}, {"copy", noLink, noRename}} {
+		t.Run(test.name, func(t *testing.T) {
+			hardLink, renameNew = test.link, test.rename
+			dir := t.TempDir()
+			path := filepath.Join(dir, "x.tailoring.yaml")
+			staged, err := stageExport(dir, "new")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := publishNew(staged, path); err != nil {
+				t.Fatal(err)
+			}
+			info, err := os.Stat(path)
+			data, readErr := os.ReadFile(path)
+			if err != nil || readErr != nil || string(data) != "new" || info.Mode().Perm() != 0600 {
+				t.Fatal(info, string(data), err, readErr)
+			}
+			if staged, err = stageExport(dir, "other"); err != nil {
+				t.Fatal(err)
+			}
+			if err := publishNew(staged, path); !errors.Is(err, os.ErrExist) {
+				t.Fatalf("got %v", err)
+			}
+			if data, err := os.ReadFile(path); err != nil || string(data) != "new" {
+				t.Fatalf("replaced an existing file: %q %v", data, err)
+			}
+		})
+	}
+}

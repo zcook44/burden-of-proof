@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -202,6 +203,44 @@ func TestOverrideRejectsPaste(t *testing.T) {
 		}
 	}
 	if m = key(typed(m, "OVERRIDE"), "enter"); m.stage != browse || !strings.Contains(m.message, "Updated 2") {
+		t.Fatal(m.View())
+	}
+}
+
+func TestUnbracketedPasteCannotOverride(t *testing.T) {
+	m := manyHosts(t, 2)
+	before := [][]byte{fileBytes(t, m.files[0].Path), fileBytes(t, m.files[1].Path)}
+	for _, k := range []string{"A", "e", "2", "note", "enter", "y"} {
+		m = key(m, k)
+	}
+	if m.stage != guard {
+		t.Fatalf("stage %v", m.stage)
+	}
+	m.settle = confirmSettle
+	unchanged := func(when string) {
+		t.Helper()
+		for i, want := range before {
+			if m.stage != guard || !bytes.Equal(want, fileBytes(t, m.files[i].Path)) {
+				t.Fatalf("%s applied the bulk change", when)
+			}
+		}
+	}
+	for _, r := range overrideToken {
+		m = send(m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	m = send(m, tea.KeyMsg{Type: tea.KeyEnter})
+	unchanged("a pasted OVERRIDE and Enter")
+	if m.ack != overrideToken || !strings.Contains(m.View(), "too quickly") {
+		t.Fatal(m.View())
+	}
+	m = send(m, tea.KeyMsg{Type: tea.KeyEnter})
+	unchanged("a second instant Enter")
+	m.lastKey = time.Now().Add(-confirmSettle)
+	m = send(resize(m, 100, 30), tea.KeyMsg{Type: tea.KeyEnter})
+	unchanged("Enter right after a resize")
+	m.lastKey = time.Now().Add(-confirmSettle)
+	m = send(m, tea.KeyMsg{Type: tea.KeyEnter})
+	if m.stage != browse || !strings.Contains(m.message, "Updated 2") {
 		t.Fatal(m.View())
 	}
 }

@@ -78,7 +78,7 @@ type model struct {
 	undurable []string    // replaced files whose directory sync failed; kept until exit
 	interrupt func() bool // reports a hangup or termination request
 	settle    time.Duration
-	lastKey   time.Time // latest input seen by the confirmation panel
+	lastKey   time.Time // latest input seen by the confirmation or OVERRIDE panel
 	helpFrom  stage
 	helpAt    int
 	ascii     bool
@@ -309,16 +309,23 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if m.stage == guard {
+			now := time.Now()
+			early := now.Sub(m.lastKey) < m.settle
+			m.lastKey = now
 			switch k {
 			case "esc":
 				m.message = ""
 				m.enterConfirm()
 				return m, nil
 			case "enter":
-				if m.ack == overrideToken && m.reviewFits() {
-					m.apply()
-				} else {
+				switch {
+				case m.ack != overrideToken || !m.reviewFits():
 					m.message = "Type OVERRIDE to authorize this bulk change"
+				case early:
+					// An unbracketed paste of the token ends with an instant Enter.
+					m.message = "Enter arrived too quickly. Pause, then press Enter again."
+				default:
+					m.apply()
 				}
 				return m, nil
 			case "backspace":
@@ -859,7 +866,7 @@ func runEditor(m model) int {
 	last, ok := final.(model)
 	if ok {
 		for _, path := range last.undurable {
-			fmt.Fprintf(os.Stderr, "WARNING: %s was replaced, but its directory sync failed. Check storage before relying on it.\n", path)
+			fmt.Fprintf(os.Stderr, "WARNING: %s was replaced, but its directory sync failed. Check storage before relying on it.\n", safe(path))
 		}
 	}
 	if interrupted.Load() {

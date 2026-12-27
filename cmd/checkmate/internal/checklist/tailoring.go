@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/zcook44/burden-of-proof/internal/tailoring"
+	"golang.org/x/sys/unix"
 )
 
 // TailoringEntry is one rule in a docket tailoring file.
@@ -205,17 +206,59 @@ func stageExport(dir, body string) (string, error) {
 	return f.Name(), nil
 }
 
-// publishNew gives staged its final name without replacing an existing file.
+// Replaced by tests to act like filesystems without these calls.
+var (
+	hardLink  = os.Link
+	renameNew = func(from, to string) error {
+		return unix.Renameat2(unix.AT_FDCWD, from, unix.AT_FDCWD, to, unix.RENAME_NOREPLACE)
+	}
+)
+
+// publishNew gives staged its final name. The kernel refuses an existing name at
+// every step, so a file created meanwhile is never replaced.
 func publishNew(staged, path string) error {
-	err := os.Link(staged, path)
-	if err == nil || errors.Is(err, os.ErrExist) {
+	err := hardLink(staged, path)
+	if unsupported(err) {
+		err = renameNew(staged, path)
+	}
+	if unsupported(err) {
+		err = copyNew(staged, path)
+	}
+	if errors.Is(err, os.ErrExist) {
+		return fmt.Errorf("%s: refusing to overwrite an existing tailoring file: %w", path, err)
+	}
+	return err
+}
+
+func unsupported(err error) bool {
+	for _, code := range []error{unix.EPERM, unix.ENOTSUP, unix.EXDEV, unix.ENOSYS, unix.EINVAL} {
+		if errors.Is(err, code) {
+			return true
+		}
+	}
+	return false
+}
+
+func copyNew(staged, path string) error {
+	body, err := os.ReadFile(staged)
+	if err != nil {
 		return err
 	}
-	// Some filesystems have no hard links.
-	if _, statErr := os.Lstat(path); !errors.Is(statErr, os.ErrNotExist) {
-		return fmt.Errorf("%s: refusing to overwrite an existing tailoring file", path)
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
 	}
-	return os.Rename(staged, path)
+	_, err = f.Write(body)
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		os.Remove(path)
+	}
+	return err
 }
 
 func tailoringFilename(benchmark string) (string, error) {

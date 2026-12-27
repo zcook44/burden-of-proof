@@ -55,7 +55,7 @@ func TestFailedWritePublishesNothing(t *testing.T) {
 	if err := os.WriteFile(kept, []byte("old"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := writePrivateReplace(kept, []byte("new")); err == nil || readAll(t, kept) != "old" {
+	if err := writePrivateReplace(kept, []byte("old"), []byte("new")); err == nil || readAll(t, kept) != "old" {
 		t.Fatal("damaged the existing tailoring file", err)
 	}
 	noStaged(t, dir)
@@ -160,4 +160,37 @@ func TestBatchRetainsEditedChecklistAndContinues(t *testing.T) {
 		t.Fatal("later host was not converted")
 	}
 	readAll(t, missing+".provenance.json")
+}
+
+func TestPrivateReplaceLocksAndRefusesLinks(t *testing.T) {
+	dir := privateDir(t)
+	path := filepath.Join(dir, "RHEL_9_STIG.tailoring.yaml")
+	if err := os.WriteFile(path, []byte("old"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(privateDir(t), "library")
+	if err := os.Symlink(dir, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePrivateReplace(filepath.Join(link, filepath.Base(path)), []byte("old"), []byte("new")); err == nil || readAll(t, path) != "old" {
+		t.Fatal("wrote through a linked directory", err)
+	}
+	if err := writePrivateReplace(path, []byte("stale"), []byte("new")); err == nil || readAll(t, path) != "old" {
+		t.Fatal("overwrote a concurrent change", err)
+	}
+	release, err := dirlock.Acquire(dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- writePrivateReplace(path, []byte("old"), []byte("new")) }()
+	time.Sleep(100 * time.Millisecond)
+	if readAll(t, path) != "old" {
+		t.Fatal("wrote while the directory was locked")
+	}
+	release()
+	if err := <-done; err != nil || readAll(t, path) != "new" {
+		t.Fatal("replacement failed", err)
+	}
+	noStaged(t, dir)
 }

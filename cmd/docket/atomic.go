@@ -162,19 +162,25 @@ func renameNew(dirfd int, tmp, name string) error {
 	return unix.Renameat(dirfd, tmp, dirfd, name)
 }
 
-// writePrivateReplace atomically replaces an existing regular file.
-func writePrivateReplace(path string, body []byte) error {
-	info, err := os.Lstat(path)
+// writePrivateReplace atomically replaces a private file while it still holds old.
+func writePrivateReplace(path string, old, body []byte) error {
+	dir := filepath.Dir(path)
+	fd, err := syscall.Open(dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if err != nil {
-		return err
-	}
-	if !info.Mode().IsRegular() {
-		return fmt.Errorf("%s is not a regular file", path)
-	}
-	fd, err := syscall.Open(filepath.Dir(path), syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
-	if err != nil {
-		return err
+		return fmt.Errorf("open directory %s: %w", dir, err)
 	}
 	defer syscall.Close(fd)
+	release, err := dirlock.Acquire(dir, outputLockWait)
+	if err != nil {
+		return err
+	}
+	defer release()
+	current, err := readPrivate(path)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(current, old) {
+		return fmt.Errorf("%s changed while it was being rewritten; run the command again", path)
+	}
 	return publishAt(fd, output{path, body}, true)
 }

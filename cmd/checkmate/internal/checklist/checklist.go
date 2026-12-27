@@ -305,7 +305,8 @@ var (
 		defer dir.Close()
 		return dir.Sync()
 	}
-	chown = (*os.File).Chown
+	chown    = (*os.File).Chown
+	getxattr = unix.Getxattr
 )
 
 // EditWithReceipt returns a receipt iff rename succeeded, even if syncing the
@@ -529,12 +530,18 @@ func copyAccess(tmp *os.File, path string, info os.FileInfo) (note string, err e
 
 func copyACL(tmp *os.File, path string) error {
 	const name = "system.posix_acl_access"
-	size, err := unix.Getxattr(path, name, nil)
-	if err != nil || size == 0 {
+	size, err := getxattr(path, name, nil)
+	if errors.Is(err, unix.ENODATA) || errors.Is(err, unix.ENOTSUP) {
 		return nil // No ACL, or a filesystem without them.
 	}
+	if err != nil {
+		return fmt.Errorf("%s: read ACL: %w", path, err)
+	}
+	if size == 0 {
+		return nil
+	}
 	acl := make([]byte, size)
-	if size, err = unix.Getxattr(path, name, acl); err != nil {
+	if size, err = getxattr(path, name, acl); err != nil {
 		return fmt.Errorf("%s: read ACL: %w", path, err)
 	}
 	if err := unix.Fsetxattr(int(tmp.Fd()), name, acl[:size], 0); err != nil {
