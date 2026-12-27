@@ -11,6 +11,7 @@ import (
 	"syscall"
 
 	"github.com/zcook44/burden-of-proof/internal/asset"
+	"github.com/zcook44/burden-of-proof/internal/buildinfo"
 	"github.com/zcook44/burden-of-proof/internal/draft"
 	"github.com/zcook44/burden-of-proof/internal/reconcile"
 )
@@ -47,6 +48,10 @@ func readFile(path string, ownerPrivate bool) ([]byte, error) {
 }
 
 func run(args []string, out, stderr io.Writer) int {
+	if len(args) == 1 && (args[0] == "--version" || args[0] == "version") {
+		fmt.Fprintln(out, buildinfo.String("docket"))
+		return 0
+	}
 	if len(args) > 0 && args[0] == "cisco-cklb" {
 		return runCisco(args[1:], out, stderr)
 	}
@@ -261,35 +266,16 @@ func runMapped(args []string, asDraft bool, out, stderr io.Writer) int {
 			return 2
 		}
 	}
-	parent := filepath.Dir(*outPath)
-	parentFD, err := syscall.Open(parent, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
-	if err != nil {
-		fmt.Fprintf(stderr, "docket: private output directory unavailable: %v\n", err)
-		return 2
-	}
-	defer syscall.Close(parentFD)
-	var info syscall.Stat_t
-	if err = syscall.Fstat(parentFD, &info); err != nil || info.Uid != uint32(os.Geteuid()) || info.Mode&077 != 0 {
-		fmt.Fprintln(stderr, "docket: output parent must be owner-private")
-		return 2
-	}
-	name := filepath.Base(*outPath)
-	if name == "." || name == ".." || name == "" {
+	if name := filepath.Base(*outPath); name == "." || name == ".." || name == "/" {
 		fmt.Fprintln(stderr, "docket: invalid output name")
 		return 2
 	}
-	fd, err := syscall.Openat(parentFD, name, syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
-	if err != nil {
-		fmt.Fprintf(stderr, "docket: output must not exist: %v\n", err)
+	if _, err := os.Lstat(*outPath); err == nil {
+		fmt.Fprintf(stderr, "docket: output must not exist: %s\n", *outPath)
 		return 2
 	}
-	file := os.NewFile(uintptr(fd), name)
-	_, err = file.Write(body)
-	if closeErr := file.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		fmt.Fprintf(stderr, "docket: incomplete output, inspect before retrying: %v\n", err)
+	if _, err := writeBatchResult(*outPath, body); err != nil {
+		fmt.Fprintf(stderr, "docket: %v\n", err)
 		return 2
 	}
 	if provenance != nil {

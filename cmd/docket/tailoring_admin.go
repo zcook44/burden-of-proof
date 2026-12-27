@@ -188,28 +188,3 @@ func runTailoringMigrate(args []string, out, stderr io.Writer) int {
 	}
 	return 0
 }
-
-func writePrivateReplace(path string, body []byte) error {
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, body, 0600); err != nil {
-		return err
-	}
-	if err := os.Chmod(tmp, 0600); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	info, err := os.Lstat(path)
-	if err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		os.Remove(tmp)
-		return fmt.Errorf("%s is a symlink", path)
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	return os.Chmod(path, 0600)
-}

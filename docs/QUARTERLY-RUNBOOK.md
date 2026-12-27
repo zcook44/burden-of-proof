@@ -353,6 +353,7 @@ Fix the file named in the error and run the same command again.
 
 - A failure in tailoring check or in a dry run writes nothing.
 - A failure while writing RHEL checklists leaves any checklists written before the failing host. The next run skips identical checklists and retries the failing host.
+- A checklist edited by hand is reported as `EDITED, retained` and left alone with its sidecar. The other hosts and the Cisco step still run, and the command exits 3. To convert that scan again, move the edited checklist and its sidecar aside.
 - A failure while writing Cisco checklists leaves the RHEL checklists from that run in place. The next run skips identical RHEL checklists and retries Cisco.
 
 `scripts/ceasefire-preflight.sh` checks ownership and then runs `tailoring check`. It exits non-zero when that check fails, when a tailoring file is nested below a host directory, and when `--evidence-root` names a tree whose tailoring check fails. The ownership walk requires directories and private files to be owner-only. Manual `*_Manual-xccdf.xml` files may be mode `0644`. Prefer `docket quarter --dry-run`. Use preflight when you also want the ownership walk and an optional `checkmate --list`:

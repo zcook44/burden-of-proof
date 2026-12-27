@@ -217,12 +217,12 @@ func TestMappedHintsAtOperatorPane(t *testing.T) {
 func TestGuardAfterResize(t *testing.T) {
 	m := manyHosts(t, 2)
 	before := fileBytes(t, m.files[0].Path)
-	for _, k := range []string{"A", "e", "2", "note", "enter", "Y", "OVERRIDE"} {
+	for _, k := range []string{"A", "e", "2", "note", "enter", "Y", "O", "V", "E", "R", "R", "I", "D", "E"} {
 		m = key(m, k)
 	}
 	next, _ := m.Update(tea.WindowSizeMsg{Width: 32, Height: 12})
 	m = key(next.(model), "enter")
-	if m.stage != guard || !strings.Contains(m.View(), "Resize") || !bytes.Equal(before, fileBytes(t, m.files[0].Path)) {
+	if m.stage != guard || !containsAll(m.View(), "32x12", "resize") || !bytes.Equal(before, fileBytes(t, m.files[0].Path)) {
 		t.Fatal("guard applied after resize")
 	}
 	m = viewKey(m, tea.KeyEsc)

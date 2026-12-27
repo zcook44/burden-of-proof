@@ -29,6 +29,26 @@ This repository owns the review-conversion policy, reconciliation, CKLB generati
 
 The connected build machine needs Go 1.22 or newer. Run `./scripts/package-ceasefire.sh 2.1.0 ./dist/releases` and then `./scripts/install-ceasefire.sh` to build and install the static Linux/amd64 `docket` and `checkmate` binaries. The archive is named `ceasefire-2.1.0-linux-amd64.tar.gz`. `RELEASE.txt` inside it names the product Ceasefire. It includes both CLIs, the Bash installer, bash completion for both commands, the RHEL preflight, a Python 3 Cisco tailoring generator, four per-OS YAML **examples**, partial Cisco root tailoring examples, the pinned [DISA CKLB 1.0 JSON schema](schemas/PROVENANCE.md), README and docs, the asset contract, both non-executable lab-source snapshots, and inner/outer SHA-256 manifests. The packaged CLIs need no Go, Python, or network on the destination; the optional tailoring generator needs Python 3. If the install prefix is not on `PATH`, the installer prints the `export PATH=...` line and still finishes. Verify the archive against an independently trusted expected hash before extraction. Stage one private library and follow [install and run](docs/README.md) and the [quarterly runbook](docs/QUARTERLY-RUNBOOK.md). `docket quarter` runs tailoring check, skips a platform that has no inputs, dry-runs what remains, then writes. `--rhel` and `--cisco` select one platform. `ceasefire-preflight.sh` exits non-zero when tailoring check fails. `cisco-cklb` remains the single-device command; `cisco-xccdf` writes a device-named result and has no preview switch. The generic archive excludes official XCCDF benchmarks, private scans, and device configurations even though this private source repository currently tracks a Cisco benchmark library. See [disconnected release](docs/DISCONNECTED-RELEASE.md).
 
+## Approved dependencies
+
+The installed commands have no runtime dependencies. Everything below is vendored and builds with `GOPROXY=off`. Adding a module needs approval.
+
+| Module | Version | Used for |
+| --- | --- | --- |
+| `github.com/charmbracelet/bubbletea` | v1.3.4 | terminal UI |
+| `github.com/charmbracelet/lipgloss` | v1.0.0 | styles and color fallback |
+| `github.com/charmbracelet/x/ansi` | v0.8.0 | text width, wrapping, truncation |
+| `github.com/charmbracelet/x/term` | v0.2.1 | terminal detection |
+| `github.com/muesli/termenv` | v0.15.2 | color profiles |
+| `github.com/santhosh-tekuri/jsonschema/v6` | v6.0.3 | optional CKLB schema validation |
+| `golang.org/x/sys` | v0.30.0 | ACL and atomic-rename system calls |
+| `golang.org/x/net` | v0.35.0 | HTML report parsing |
+| `gopkg.in/yaml.v3` | v3.0.1 | tailoring and config files |
+
+Their vendored dependencies are `aymanbagabas/go-osc52/v2`, `erikgeiser/coninput`, `lucasb-eyer/go-colorful`, `mattn/go-isatty`, `mattn/go-localereader`, `mattn/go-runewidth`, `muesli/ansi`, `muesli/cancelreader`, `rivo/uniseg`, `golang.org/x/sync`, and `golang.org/x/text`, at the versions in `go.mod`.
+
+The optional Cisco generator scripts use only the Python 3 standard library.
+
 ## Scan and review boundaries
 
 ```mermaid

@@ -8,7 +8,7 @@ umask 022
 usage() {
   printf 'Usage: %s [--prefix DIR] [TARBALL]\n' "${0##*/}" >&2
   printf '       %s --from-source [--prefix DIR]\n' "${0##*/}" >&2
-  printf 'Default prefix is $HOME/.local. Default tarball is the newest dist/releases/ceasefire-*-linux-amd64.tar.gz.\n' >&2
+  printf 'Default prefix is $HOME/.local. Default tarball is the highest version of dist/releases/ceasefire-*-linux-amd64.tar.gz.\n' >&2
   printf 'A docket-*-linux-amd64.tar.gz from release 2.0.0 is still accepted.\n' >&2
   exit 2
 }
@@ -58,6 +58,16 @@ ensure_path() {
   printf '  %s\n' "$line" >&2
 }
 
+# check_members refuses an archive that could write outside its own directory.
+check_members() {
+  local names types
+  names=$(tar -P -tzf "$1") || die "cannot read archive: $1"
+  types=$(tar -P -tvzf "$1") || die "cannot read archive: $1"
+  if grep -Eq '^/|(^|/)\.\.(/|$)' <<<"$names"; then die "archive member has an absolute or parent path: $1"; fi
+  if grep -Evq '^[-d]' <<<"$types"; then die "archive contains a link or special file: $1"; fi
+  [[ $(cut -d/ -f1 <<<"$names" | sort -u | wc -l) -eq 1 ]] || die "archive must contain one top-level directory: $1"
+}
+
 binary=
 checkmate_bin=
 checkmate_completion=$script_dir/checkmate-completion.bash
@@ -70,21 +80,25 @@ if [[ $from_source -eq 1 ]]; then
   if ! (cd "$repo" && GOPROXY=off GOSUMDB=off GOTOOLCHAIN=local GOWORK=off CGO_ENABLED=0 GOFLAGS=-mod=vendor go build -trimpath -ldflags='-s -w' -o "$binary" ./cmd/docket && GOPROXY=off GOSUMDB=off GOTOOLCHAIN=local GOWORK=off CGO_ENABLED=0 GOFLAGS=-mod=vendor go build -trimpath -ldflags='-s -w' -o "$checkmate_bin" ./cmd/checkmate); then
     die "offline Go build failed. Dependencies were not satisfied from vendor/."
   fi
-  [[ -x $binary && -x $checkmate_bin ]] || die "Go reported success and left no binary. That is not success."
+  [[ -f $binary && -f $checkmate_bin ]] || die "Go reported success and left no binary. That is not success."
 else
   if [[ -z $tarball ]]; then
     [[ -d $repo/dist/releases ]] || die "no dist/releases directory. Build a tarball first, or pass its path."
-    tarball=$(find "$repo/dist/releases" -maxdepth 1 -type f \( -name 'ceasefire-*-linux-amd64.tar.gz' -o -name 'docket-*-linux-amd64.tar.gz' \) -printf '%T@ %p\n' | sort -nr | awk 'NR==1 { print substr($0, index($0,$2)) }')
+    tarball=$(find "$repo/dist/releases" -maxdepth 1 -type f \( -name 'ceasefire-*-linux-amd64.tar.gz' -o -name 'docket-*-linux-amd64.tar.gz' \) -printf '%f\n' |
+      sed -E 's/^(ceasefire|docket)-(.*)-linux-amd64\.tar\.gz$/\2 &/' | awk '{ v=$1; sub(/-/, "~", v); print v, $2 }' | sort -k1,1V -k2,2r | tail -n 1 | cut -d' ' -f2)
+    [[ -n $tarball ]] && tarball=$repo/dist/releases/$tarball
     [[ -n $tarball ]] || die "no ceasefire-*-linux-amd64.tar.gz or docket-*-linux-amd64.tar.gz under dist/releases"
   fi
   [[ -f $tarball && ! -L $tarball ]] || die "tarball is not a regular file: $tarball"
   [[ -f ${tarball}.sha256 && ! -L ${tarball}.sha256 ]] || die "checksum file is missing beside the tarball"
   (cd -- "$(dirname -- "$tarball")" && sha256sum -c "$(basename -- "${tarball}.sha256")") >/dev/null || die "checksum verification failed: $tarball"
+  check_members "$tarball"
   extract_tmp=$(mktemp -d "${TMPDIR:-/tmp}/ceasefire-install.XXXXXXXX")
-  tar -xzf "$tarball" -C "$extract_tmp"
+  tar --no-same-owner -xzf "$tarball" -C "$extract_tmp"
+  # Test -f, not -x: a hardened /tmp is mounted noexec, which makes -x false.
   archive_name=$(find "$extract_tmp" -mindepth 1 -maxdepth 1 -type d -printf '%f\n')
-  [[ $(printf '%s\n' "$archive_name" | wc -l) -eq 1 && -x $extract_tmp/$archive_name/bin/docket ]] || die "archive does not contain bin/docket"
-  [[ -x $extract_tmp/$archive_name/bin/checkmate ]] || die "archive does not contain bin/checkmate"
+  [[ $(printf '%s\n' "$archive_name" | wc -l) -eq 1 && -f $extract_tmp/$archive_name/bin/docket && ! -L $extract_tmp/$archive_name/bin/docket ]] || die "archive does not contain bin/docket"
+  [[ -f $extract_tmp/$archive_name/bin/checkmate && ! -L $extract_tmp/$archive_name/bin/checkmate ]] || die "archive does not contain bin/checkmate"
   binary=$extract_tmp/$archive_name/bin/docket
   checkmate_bin=$extract_tmp/$archive_name/bin/checkmate
   if [[ -f $extract_tmp/$archive_name/scripts/docket-completion.bash ]]; then

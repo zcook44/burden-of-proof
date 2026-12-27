@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -9,9 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
-	"syscall"
 
 	"github.com/zcook44/burden-of-proof/internal/batch"
 	"github.com/zcook44/burden-of-proof/internal/config"
@@ -28,50 +25,8 @@ func bundleDigest(parts ...[]byte) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// writeBatchResult uses a held owner-private directory, no-follow, and exclusive
-// creation. Existing output may be skipped only when its complete bytes match.
-func writeBatchResult(path string, body []byte) (bool, error) {
-	fd, err := syscall.Open(filepath.Dir(path), syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
-	if err != nil {
-		return false, err
-	}
-	defer syscall.Close(fd)
-	var stat syscall.Stat_t
-	if err := syscall.Fstat(fd, &stat); err != nil {
-		return false, err
-	}
-	if stat.Uid != uint32(os.Geteuid()) || stat.Mode&0077 != 0 {
-		return false, fmt.Errorf("output directory is not owner-private: %s", filepath.Dir(path))
-	}
-	name := filepath.Base(path)
-	existing, err := readPrivate(path)
-	if err == nil {
-		if !bytes.Equal(existing, body) {
-			return false, fmt.Errorf("existing output differs from current conversion: %s", path)
-		}
-		return true, nil
-	}
-	if !errors.Is(err, syscall.ENOENT) {
-		return false, err
-	}
-	outfd, err := syscall.Openat(fd, name, syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
-	if err != nil {
-		return false, fmt.Errorf("output must not exist: %w", err)
-	}
-	f := os.NewFile(uintptr(outfd), path)
-	n, writeErr := f.Write(body)
-	closeErr := f.Close()
-	if writeErr == nil && n != len(body) {
-		writeErr = io.ErrShortWrite
-	}
-	if writeErr == nil {
-		writeErr = closeErr
-	}
-	if writeErr != nil {
-		return false, fmt.Errorf("incomplete output %s: %w", path, writeErr)
-	}
-	return false, nil
-}
+// exitEdited reports a finished batch that left hand-edited checklists alone.
+const exitEdited = 3
 
 func runBatch(args []string, out, stderr io.Writer) int {
 	flags := flag.NewFlagSet("batch-cklb", flag.ContinueOnError)
@@ -129,7 +84,11 @@ func runBatch(args []string, out, stderr io.Writer) int {
 		// The explicit benchmark's OS is checked by reconciliation for every scan.
 		selected[0] = selection{*benchmarkPath, data}
 	}
-	created, skipped := 0, 0
+	created, skipped, edited := 0, 0, 0
+	retain := func(path string) {
+		edited++
+		fmt.Fprintf(stderr, "EDITED, retained %s: existing output differs from current conversion\n", path)
+	}
 	for _, s := range scans {
 		scan, err := readPrivate(s.XCCDF)
 		if err != nil {
@@ -278,6 +237,10 @@ func runBatch(args []string, out, stderr io.Writer) int {
 			return 2
 		}
 		wasSkipped, err := writeBatchResult(path, body)
+		if errors.Is(err, errEdited) {
+			retain(path)
+			continue
+		}
 		if err != nil {
 			fmt.Fprintf(stderr, "batch %s: %v (created=%d skipped=%d)\n", s.XCCDF, err, created, skipped)
 			return 2
@@ -296,16 +259,13 @@ func runBatch(args []string, out, stderr io.Writer) int {
 				}
 				// Provenance doesn't match - warn and overwrite both files
 				fmt.Fprintf(out, "WARNING: %s provenance changed (tailoring, benchmark, or inputs differ); overwriting\n", path)
-				os.Remove(path)
-				os.Remove(path + ".provenance.json")
-				// Rewrite checklist
-				if _, err := writeBatchResult(path, body); err != nil {
-					fmt.Fprintf(stderr, "batch overwrite %s: %v\n", path, err)
-					return 2
+				err := replaceOutputs(path, body, output{path, body}, output{path + ".provenance.json", provenance})
+				if errors.Is(err, errEdited) {
+					retain(path)
+					continue
 				}
-				// Write new provenance
-				if _, err := writeBatchResult(path+".provenance.json", provenance); err != nil {
-					fmt.Fprintf(stderr, "batch provenance %s: %v\n", path, err)
+				if err != nil {
+					fmt.Fprintf(stderr, "batch overwrite %s: %v\n", path, err)
 					return 2
 				}
 				created++
@@ -338,6 +298,10 @@ func runBatch(args []string, out, stderr io.Writer) int {
 		fmt.Fprintf(out, "bundles: %d; no files written\n", len(scans))
 		return 0
 	}
-	fmt.Fprintf(out, "complete: %d bundles; created=%d skipped=%d\n", len(scans), created, skipped)
+	fmt.Fprintf(out, "complete: %d bundles; created=%d skipped=%d edited=%d\n", len(scans), created, skipped, edited)
+	if edited > 0 {
+		fmt.Fprintf(stderr, "batch: %d edited checklist(s) retained; move one aside to convert that scan again\n", edited)
+		return exitEdited
+	}
 	return 0
 }

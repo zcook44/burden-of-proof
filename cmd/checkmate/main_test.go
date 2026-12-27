@@ -12,8 +12,10 @@ import (
 
 // Simulate the window-size event delivered by a real terminal.
 func sizedFixture(files []checklist.File) model {
-	m, _ := newModel(files).Update(tea.WindowSizeMsg{Width: 100, Height: 30})
-	return m.(model)
+	m := newModel(files)
+	m.settle = 0 // Synthetic keys arrive instantly.
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	return next.(model)
 }
 
 func sample(t *testing.T, dir, host, status string) string {
@@ -31,10 +33,9 @@ func sample(t *testing.T, dir, host, status string) string {
 }
 func key(m model, k string) model {
 	var msg tea.KeyMsg
-	if k == "enter" {
-		msg.Type = tea.KeyEnter
-	} else if k == "space" {
-		msg.Type = tea.KeySpace
+	named := map[string]tea.KeyType{"enter": tea.KeyEnter, "space": tea.KeySpace, "tab": tea.KeyTab, "esc": tea.KeyEsc}
+	if kind, ok := named[k]; ok {
+		msg.Type = kind
 	} else {
 		msg.Type = tea.KeyRunes
 		msg.Runes = []rune(k)

@@ -26,19 +26,98 @@ func statusColor(status string) string {
 		return "gray"
 	}
 }
+
+// Dark values are the suite palette. Light values keep it readable on white.
+var (
+	colorBrand   = lipgloss.AdaptiveColor{Light: "#1F5FA8", Dark: "#7EB6FF"}
+	colorDanger  = lipgloss.AdaptiveColor{Light: "#B02A2A", Dark: "#F07070"}
+	colorHealthy = lipgloss.AdaptiveColor{Light: "#1E7A46", Dark: "#67C58F"}
+	colorMuted   = lipgloss.AdaptiveColor{Light: "#595959", Dark: "#B8B8B8"}
+	colorReview  = lipgloss.AdaptiveColor{Light: "#8A5A00", Dark: "#E8B86D"}
+	colorBorder  = lipgloss.Color("#718096")
+
+	brandStyle  = lipgloss.NewStyle().Bold(true).Foreground(colorBrand)
+	dangerStyle = lipgloss.NewStyle().Bold(true).Foreground(colorDanger)
+	keyStyle    = lipgloss.NewStyle().Bold(true)
+)
+
+// asciiGlyphs swaps each symbol for one of equal width, so layout is unchanged.
+var asciiGlyphs = strings.NewReplacer(
+	"╭", "+", "╮", "+", "╰", "+", "╯", "+", "╔", "+", "╗", "+", "╚", "+", "╝", "+",
+	"─", "-", "═", "=", "│", "|", "║", "|",
+	"✓", "+", "⊘", "/", "○", "o", "→", ">", "·", "|", "…", "~", "—", "-", "↵", "/",
+)
+
+// asciiTerminal reports a locale that cannot show those symbols.
+func asciiTerminal(getenv func(string) string) bool {
+	for _, name := range []string{"LC_ALL", "LC_CTYPE", "LANG"} {
+		if value := strings.ToLower(getenv(name)); value != "" {
+			return !strings.Contains(value, "utf-8") && !strings.Contains(value, "utf8")
+		}
+	}
+	return false
+}
 func statusBadge(status string) string {
 	switch statusColor(status) {
 	case "red":
-		return lipgloss.NewStyle().Foreground(lipgloss.Color("#F07070")).Render("! OPEN")
+		return lipgloss.NewStyle().Foreground(colorDanger).Render("! " + statusName(status))
 	case "green":
-		return lipgloss.NewStyle().Foreground(lipgloss.Color("#67C58F")).Render("✓ NOT A FINDING")
+		return lipgloss.NewStyle().Foreground(colorHealthy).Render("✓ " + statusName(status))
 	case "black":
-		return lipgloss.NewStyle().Foreground(lipgloss.Color("#111111")).Background(lipgloss.Color("#B8B8B8")).Render("⊘ NOT APPLICABLE")
+		return lipgloss.NewStyle().Foreground(lipgloss.Color("#111111")).Background(lipgloss.Color("#B8B8B8")).Render("⊘ " + statusName(status))
 	default:
-		return lipgloss.NewStyle().Foreground(lipgloss.Color("#A0A0A0")).Render("○ NOT REVIEWED")
+		return lipgloss.NewStyle().Foreground(colorMuted).Render("○ " + statusName(status))
 	}
 }
-func (m model) pageSize() int { return max(1, min(10, m.height-19)) }
+func statusName(status string) string {
+	switch status {
+	case "open":
+		return "OPEN"
+	case "not_a_finding":
+		return "NOT A FINDING"
+	case "not_applicable":
+		return "NOT APPLICABLE"
+	default:
+		return "NOT REVIEWED"
+	}
+}
+func (m model) mode() string {
+	switch m.stage {
+	case choose, comment:
+		return "[EDIT]"
+	case confirm, guard, preview:
+		return "[REVIEW]"
+	case reconcile:
+		return "[LOCKED]"
+	case help:
+		return "[HELP]"
+	default:
+		return "[BROWSE]"
+	}
+}
+func (m model) header(context string) string {
+	return brandStyle.Render("CHECKMATE") + " · " + context + " · " + m.mode()
+}
+
+// hintLines lays out "key action" hints, wrapping between hints, never inside one.
+func hintLines(width int, hints ...string) []string {
+	lines, used := []string{}, 0
+	for _, hint := range hints {
+		name, action, _ := strings.Cut(hint, " ")
+		text, w := keyStyle.Render(name)+" "+action, ansi.StringWidth(hint)
+		if len(lines) > 0 && used+2+w <= width {
+			lines[len(lines)-1] += "  " + text
+			used += 2 + w
+		} else {
+			lines, used = append(lines, text), w
+		}
+	}
+	return lines
+}
+func wordLines(s string, width int) []string {
+	return strings.Split(ansi.Wrap(s, max(1, width), ""), "\n")
+}
+func (m model) inner() int { return max(1, m.width-4) }
 func (m model) selectedRefs() []match {
 	visible := m.visible()
 	if len(visible) == 0 {
@@ -75,39 +154,191 @@ func pageFocus(k string, focus, count, page int) int {
 func (m model) frame(lines []string) string {
 	w := max(4, m.width)
 	inner := w - 4
+	// The last line holds the keys, so drop rows above it when space runs out.
+	if room := max(1, m.height-2); len(lines) > room {
+		lines = append(lines[:room-1:room-1], lines[len(lines)-1])
+	}
 	for i, line := range lines {
 		lines[i] = ansi.Truncate(line, inner, "…")
 	}
-	return lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("#718096")).Width(w - 2).Render(strings.Join(lines, "\n"))
+	return lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(colorBorder).Width(w - 2).Render(strings.Join(lines, "\n"))
 }
-func (m model) separator() string { return strings.Repeat("─", max(36, m.width-4)) }
-func (m model) render() string {
-	if m.stage == reconcile {
-		path := m.files[m.written.file].Path
-		return m.frame([]string{"Writes blocked: reload required", "r reload (read-only)  q quit", fmt.Sprintf("%d pending; no automatic retry", m.written.pending), "Replaced: " + safe(hostLabel(path)), safe(path), safe(m.message)})
+func (m model) separator() string { return strings.Repeat("─", m.inner()) }
+func (m model) sizeNotice() []string {
+	return wordLines(fmt.Sprintf("Terminal is %dx%d — resize to at least 80x24 to apply.", m.width, m.height), m.inner())
+}
+
+// notices are shown until acted on; a failed directory sync stays until exit.
+func (m model) notices() []string {
+	out := []string{}
+	if len(m.undurable) > 0 {
+		hosts := make([]string, len(m.undurable))
+		for i, path := range m.undurable {
+			hosts[i] = safe(hostLabel(path))
+		}
+		out = append(out, dangerStyle.Render("! Not confirmed on disk:")+" "+joinHosts(hosts, max(16, m.inner()-50))+" (directory sync failed)")
 	}
-	if (m.stage == confirm || m.stage == guard) && !m.reviewFits() {
+	if m.message != "" {
+		lines := wordLines("Notice: "+safe(m.message), m.inner())
+		if len(lines) > 3 {
+			lines = append(lines[:2:2], lines[2]+"…")
+		}
+		out = append(out, lines...)
+	}
+	return out
+}
+func (m model) renderReconcile() string {
+	path := m.files[m.written.file].Path
+	lines := []string{m.header("Writes blocked: reload required"), "Replaced: " + safe(hostLabel(path)), safe(path)}
+	lines = append(lines, m.notices()...)
+	hosts := m.pendingHosts()
+	lines = append(lines, fmt.Sprintf("%d pending; no automatic retry", len(hosts)))
+	hints := hintLines(m.inner(), "r reload (read-only)", "? help", "q quit")
+	if rows := m.height - 2 - len(lines) - len(hints); len(hosts) > 0 && rows > 0 {
+		pending := wordLines(joinHosts(hosts, m.inner()*rows), m.inner())
+		for budget := m.inner() * rows; len(pending) > rows && budget > 0; budget -= 8 {
+			pending = wordLines(joinHosts(hosts, budget), m.inner())
+		}
+		lines = append(lines, pending...)
+	}
+	return m.frame(append(lines, hints...))
+}
+
+// renderCompact keeps the current control and keys on screen below 80x24.
+func (m model) renderCompact(visible []int) string {
+	if m.stage == search || m.stage == hostSearch {
+		return m.searchDialog()
+	}
+	lines := append(m.sizeNotice(), m.header(fmt.Sprintf("%d matches", len(visible))))
+	if len(visible) == 0 {
+		lines = append(append(lines, "No matching controls."), m.notices()...)
+		return m.frame(append(lines, hintLines(m.inner(), "/,h find", "f status", "F severity", "? help", "q quit")...))
+	}
+	g := m.groups[visible[m.cursor]]
+	ref := g.matches[m.hostIndices(g)[m.host]]
+	mark := " "
+	if ref.selected {
+		mark = "x"
+	}
+	lines = append(lines,
+		fmt.Sprintf("[%d/%d] %s %s", m.cursor+1, len(visible), safe(g.sample.ID), strings.ToUpper(safe(g.sample.Severity))),
+		fmt.Sprintf("> [%s] %s %s", mark, statusBadge(m.files[ref.file].Rules[ref.rule].Status), safe(hostLabel(m.files[ref.file].Path))))
+	lines = append(lines, m.notices()...)
+	switch m.stage {
+	case choose:
+		lines = append(lines, hintLines(m.inner(), "1/o Open", "2/n Not a Finding", "3/a Not Applicable", "4/r Not Reviewed", "Esc cancel")...)
+	case comment:
+		draft := wrapLines(m.note+"_", m.inner())
+		lines = append(append(lines, "Comment:"), draft[max(0, len(draft)-2):]...)
+		lines = append(lines, hintLines(m.inner(), "Enter review", "Esc discard")...)
+	default:
+		lines = append(lines, hintLines(m.inner(), "j/k control", "Tab host", "Space select", "e edit", "v details", "? help", "q quit")...)
+	}
+	return m.frame(lines)
+}
+
+var helpText = []string{
+	"Move",
+	"  j/k, arrows      previous or next control; scroll a document",
+	"  g/G              first or last control; top or end of a document",
+	"  Tab, Shift+Tab   next or previous host",
+	"  PgUp/PgDn        page hosts or a document; Ctrl+U/Ctrl+D half a page",
+	"  Home/End         first or last host; top or end of a document",
+	"Find",
+	"  /                search controls",
+	"  h                search hosts",
+	"  f/F              cycle the status or severity filter",
+	"Select and edit",
+	"  Space            select or clear the focused host",
+	"  m/A/c            match the filter, select all hosts, or clear",
+	"  v                full check, findings and comment",
+	"  e, Enter         edit the selected hosts",
+	"Confirm",
+	"  y                apply; Enter never applies",
+	"  n, Esc           discard the draft",
+	"  Each edit keeps the replaced file as NAME.cklb.bak.",
+	"Leave",
+	"  Esc, q           back from a view; q quits from the main screen",
+	"  Ctrl+C           quit from anywhere",
+}
+
+func (m model) renderHelp() string {
+	return m.renderDocument([]string{m.header("Keys")}, m.helpAt, "Lines", m.helpHints())
+}
+func (m model) helpHints() []string {
+	return hintLines(m.inner(), "j/k scroll", "PgUp/PgDn page", "g/G ends", "?/q/Esc back")
+}
+func (m model) detailHints() []string {
+	return hintLines(m.inner(), "j/k scroll", "PgUp/PgDn page", "g/G ends", "q/Esc/v back", "? help")
+}
+func (m model) previewHints() []string {
+	return hintLines(m.inner(), "j/k scroll", "PgUp/PgDn page", "g/G ends", "Tab next host", "q/Esc/v back", "? help")
+}
+
+// document returns the open view's full text and how many rows of it fit.
+func (m model) document() (content []string, size int) {
+	switch m.stage {
+	case help:
+		return helpText, m.documentRows(1, m.helpHints())
+	case details, preview:
+		visible := m.visible()
+		if len(visible) == 0 {
+			return nil, 1
+		}
+		g := m.groups[visible[m.cursor]]
+		if m.stage == details {
+			return m.detailContent(g), m.documentRows(2, m.detailHints())
+		}
+		return m.previewContent(), m.documentRows(1, m.previewHints())
+	}
+	return nil, 1
+}
+
+// documentRows leaves room for the border, two separators and the position line.
+func (m model) documentRows(head int, hints []string) int {
+	return max(1, m.height-5-head-len(hints))
+}
+func (m model) renderDocument(head []string, offset int, label string, hints []string) string {
+	content, size := m.document()
+	start := scrollTo("", offset, size, len(content))
+	end := min(len(content), start+size)
+	lines := append(append([]string{}, head...), m.separator())
+	lines = append(lines, content[start:end]...)
+	lines = append(lines, m.separator(), fmt.Sprintf("%s %d-%d of %d (%d%%)", label, start+1, end, len(content), 100*end/max(1, len(content))))
+	return m.frame(append(lines, hints...))
+}
+func (m model) render() string {
+	if m.width < 1 || m.height < 1 {
+		return "Measuring terminal…"
+	}
+	switch {
+	case m.stage == help:
+		return m.renderHelp()
+	case m.stage == reconcile:
+		return m.renderReconcile()
+	case (m.stage == confirm || m.stage == guard) && !m.reviewFits():
 		hint := "N/Esc discard draft"
 		if m.stage == guard {
 			hint = "Esc back to review"
 		}
-		return m.frame([]string{"Resize to 80x24 to apply.", hint})
+		return m.frame(append(m.sizeNotice(), hintLines(m.inner(), hint)...))
+	case m.stage != details && m.stage != preview && !m.reviewFits():
+		return m.renderCompact(m.visible())
 	}
 	visible := m.visible()
 	schemaMode := "OFF"
 	if m.schema != nil {
 		schemaMode = "ON"
 	}
-	lines := []string{fmt.Sprintf("CHECKMATE   %d checklist(s)  ·  %d control groups   Schema: %s", len(m.files), len(m.groups), schemaMode)}
+	lines := []string{m.header(fmt.Sprintf("%d checklist(s) · %d control groups · Schema: %s", len(m.files), len(m.groups), schemaMode))}
 	if m.benchmark != "" {
 		lines = append(lines, "Benchmark: "+safe(m.benchmark))
 	}
 	lines = append(lines, fmt.Sprintf("Status: %s  Severity: %s  Search: %s  Host: %s  %d matches", filters[m.filter], severities[m.severityFilter], safe(m.query), safe(m.hostQuery), len(visible)), m.separator())
 	if len(visible) == 0 {
-		lines = append(lines, "No matching controls.", "/ STIG search  h host search", "f status  F severity  q quit")
-		if m.message != "" {
-			lines = append(lines, "Notice: "+safe(m.message))
-		}
+		lines = append(lines, "No matching controls.")
+		lines = append(lines, hintLines(m.inner(), "/ STIG search", "h host search", "f status", "F severity", "? help", "q quit")...)
+		lines = append(lines, m.notices()...)
 		return m.overlayStage(m.frame(lines))
 	}
 	g := m.groups[visible[m.cursor]]
@@ -125,7 +356,7 @@ func (m model) render() string {
 		return m.renderPreview(g)
 	}
 	lines = append(lines, fmt.Sprintf("[%d/%d] %s  %s  severity: %s", m.cursor+1, len(visible), safe(r.Benchmark), safe(r.ID), strings.ToUpper(safe(r.Severity))))
-	lines = append(lines, fmt.Sprintf("Rule: %s   Release: %s", safe(r.RuleID), safe(r.Release)))
+	lines = append(lines, fmt.Sprintf("Rule: %s   Release: %s", safe(r.RuleID), releaseName(r.Release)))
 	indices := m.hostIndices(g)
 	affected := fmt.Sprintf("Affected checklists   %d selected of %d", m.selectedCount(), len(g.matches))
 	if hidden := len(g.matches) - len(indices); m.hostQuery != "" && hidden > 0 {
@@ -147,7 +378,11 @@ func (m model) render() string {
 			focus = ">"
 		}
 		host := safe(filepath.Base(filepath.Dir(m.files[ref.file].Path)))
-		lines = append(lines, fmt.Sprintf("%s [%s] %-24s  %s", focus, selected, clip(host, 24), statusBadge(row.Status)))
+		label := fmt.Sprintf("%s [%s] %-24s", focus, selected, clip(host, 24))
+		if i == m.host {
+			label = brandStyle.Render(label)
+		}
+		lines = append(lines, label+"  "+statusBadge(row.Status))
 	}
 	lines = append(lines, fmt.Sprintf("Hosts %d-%d of %d   PgUp/PgDn pages   Home/End jumps", start+1, end, len(indices)), m.separator())
 	focused := g.matches[indices[m.host]]
@@ -157,11 +392,11 @@ func (m model) render() string {
 	lines = append(lines, m.separator())
 	switch m.stage {
 	case browse:
-		lines = append(lines, "j/k controls  Tab/Shift+Tab host  Space select  m match  A all  c none", "/,h find  f/F filters  v details  e edit  Esc clear notice  q quit")
+		lines = append(lines, hintLines(m.inner(), "j/k controls", "Tab/Shift+Tab host", "Space select", "m match", "A all", "c none", "/,h find", "f/F filters", "v details", "e edit", "Esc clear notice", "q quit", "? help")...)
 	case search, hostSearch:
 		lines = append(lines, "Finder is open")
 	case choose:
-		lines = append(lines, "1/o Open   2/n Not a Finding   3/a Not Applicable   4/r Not Reviewed", "Esc cancel")
+		lines = append(lines, hintLines(m.inner(), "1/o Open", "2/n Not a Finding", "3/a Not Applicable", "4/r Not Reviewed", "Esc cancel", "? help")...)
 	case comment:
 		lines = append(lines, "New state: "+statusBadge(m.target), "Comment: Ctrl+J newline  Enter review  Esc discard draft")
 		wrapped := wrapLines(m.note, max(1, m.width-7))
@@ -169,9 +404,7 @@ func (m model) render() string {
 		lines = append(lines, wrapped[start:]...)
 		lines = append(lines, "_")
 	}
-	if m.message != "" {
-		lines = append(lines, "Notice: "+safe(m.message))
-	}
+	lines = append(lines, m.notices()...)
 	return m.overlayStage(m.frame(lines))
 }
 func (m model) overlayStage(framed string) string {
@@ -183,7 +416,7 @@ func (m model) overlayStage(framed string) string {
 	}
 }
 func (m model) searchDialog() string {
-	inner := max(24, m.width-18)
+	inner := min(max(24, m.width-18), max(4, m.width-2))
 	title := "STIG search"
 	prompt := m.query
 	n := len(m.visible())
@@ -194,7 +427,7 @@ func (m model) searchDialog() string {
 	}
 	page := 8
 	if m.height < 30 {
-		page = 6
+		page = max(1, min(6, m.height-6))
 	}
 	cur := 0
 	if n > 0 {
@@ -217,7 +450,10 @@ func (m model) searchDialog() string {
 		lines = append(lines, mark+" "+m.searchRow(i, inner))
 	}
 	lines = append(lines, "", "> "+safe(prompt)+"_", "Enter accept   Esc cancel   up/down move   ctrl+u clear")
-	return lipgloss.NewStyle().Border(lipgloss.DoubleBorder()).BorderForeground(lipgloss.Color("#7EB6FF")).Padding(0, 1).Width(inner).Render(strings.Join(lines, "\n"))
+	for i := range lines {
+		lines[i] = ansi.Truncate(lines[i], inner-2, "…")
+	}
+	return lipgloss.NewStyle().Border(lipgloss.DoubleBorder()).BorderForeground(colorBrand).Padding(0, 1).Width(inner).Render(strings.Join(lines, "\n"))
 }
 func (m model) searchRow(i, inner int) string {
 	if m.stage == hostSearch {
@@ -253,9 +489,10 @@ func (m model) confirmDialog(g group, page int) string {
 	for _, ref := range selected {
 		counts[m.files[ref.file].Rules[ref.rule].Status]++
 	}
-	lines := []string{"Confirm this change", fmt.Sprintf("%s  %s", safe(g.sample.Benchmark), safe(g.sample.ID)), fmt.Sprintf("%d selected of %d", len(selected), len(g.matches)), fmt.Sprintf("Was  Open %d · Not a Finding %d · Not Applicable %d · Not Reviewed %d", counts["open"], counts["not_a_finding"], counts["not_applicable"], counts["not_reviewed"]), ""}
+	lines := []string{m.applyTitle(len(selected)), fmt.Sprintf("%s  %s", safe(g.sample.Benchmark), safe(g.sample.ID)), fmt.Sprintf("%d selected of %d", len(selected), len(g.matches)), fmt.Sprintf("Was  Open %d · Not a Finding %d · Not Applicable %d · Not Reviewed %d", counts["open"], counts["not_a_finding"], counts["not_applicable"], counts["not_reviewed"]), ""}
 	if len(selected) == 0 {
-		lines = append(lines, "No hosts selected. No files will change.", "", "N/Esc cancel")
+		lines = append(lines, "No hosts selected. No files will change.", "")
+		lines = append(lines, hintLines(inner-2, "n/N/Esc cancel")...)
 	} else {
 		oldStatus := m.files[selected[0].file].Rules[selected[0].rule].Status
 		oldComment := m.files[selected[0].file].Rules[selected[0].rule].Comment
@@ -290,12 +527,27 @@ func (m model) confirmDialog(g group, page int) string {
 			}
 			lines = append(lines, fmt.Sprintf("%s %-16s %s  →  %s", focus, clip(safe(hostLabel(m.files[ref.file].Path)), 16), statusBadge(old.Status), statusBadge(m.target)))
 		}
-		lines = append(lines, "", fmt.Sprintf("Hosts %d-%d of %d   PgUp/PgDn page   Home/End jump", start+1, end, len(selected)), "Provenance sidecars stay stale after Y.", "y/Y apply   n/N/Esc discard draft   e edit comment   v preview")
+		lines = append(lines, "", fmt.Sprintf("Hosts %d-%d of %d   PgUp/PgDn page   Home/End jump", start+1, end, len(selected)), "Provenance sidecars stay stale. Each replaced file is kept as .bak.")
+		lines = append(lines, hintLines(inner-2, "y/Y apply", "n/N/Esc discard draft", "e edit comment", "v preview", "? help")...)
 	}
+	lines = append(lines, m.notices()...)
 	for i := range lines {
 		lines[i] = ansi.Truncate(lines[i], inner-2, "…")
 	}
-	return lipgloss.NewStyle().Border(lipgloss.DoubleBorder()).BorderForeground(lipgloss.Color("#E8B86D")).Padding(0, 1).Width(inner).Render(strings.Join(lines, "\n"))
+	return lipgloss.NewStyle().Border(lipgloss.DoubleBorder()).BorderForeground(colorReview).Padding(0, 1).Width(inner).Render(strings.Join(lines, "\n"))
+}
+
+// applyTitle names the write that y performs.
+func (m model) applyTitle(hosts int) string {
+	if hosts == 0 {
+		return "Apply: nothing selected"
+	}
+	return dangerStyle.Render(fmt.Sprintf("Apply: set %d host(s) to %s", hosts, statusName(m.target)))
+}
+
+// releaseName drops the label that DISA release_info already carries.
+func releaseName(s string) string {
+	return safe(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(s), "Release:")))
 }
 func overlayCenter(bg, fg string) string {
 	bgLines := strings.Split(bg, "\n")
@@ -338,10 +590,10 @@ func overlayCenter(bg, fg string) string {
 	}
 	return strings.Join(bgLines, "\n")
 }
-func (m model) renderPreview(g group) string {
+func (m model) previewContent() []string {
 	selected := m.selectedRefs()
 	if len(selected) == 0 {
-		return m.confirmDialog(g, m.confirmPage())
+		return nil
 	}
 	ref := selected[min(m.reviewHost, len(selected)-1)]
 	old := m.files[ref.file].Rules[ref.rule]
@@ -350,21 +602,19 @@ func (m model) renderPreview(g group) string {
 	content = append(content, "Old state: "+statusBadge(old.Status), "Old comment:")
 	content = append(content, wrapLines(old.Comment, max(1, m.width-6))...)
 	content = append(content, "", "New state: "+statusBadge(m.target), "New comment:")
-	content = append(content, wrapLines(m.note, max(1, m.width-6))...)
-	size := max(1, m.height-10)
-	start := min(m.detailOffset, max(0, len(content)-1))
-	end := min(len(content), start+size)
-	lines := []string{fmt.Sprintf("CHECKMATE   Full change preview  host %d/%d", min(m.reviewHost, len(selected)-1)+1, len(selected)), m.separator()}
-	lines = append(lines, content[start:end]...)
-	lines = append(lines, m.separator(), fmt.Sprintf("Lines %d-%d of %d   j/k scroll   PgUp/PgDn pages   Tab next host   Esc return", start+1, end, len(content)))
-	return m.frame(lines)
+	return append(content, wrapLines(m.note, max(1, m.width-6))...)
+}
+func (m model) renderPreview(g group) string {
+	hosts := m.selectedCount()
+	if hosts == 0 {
+		return m.confirmDialog(g, m.confirmPage())
+	}
+	title := m.header(fmt.Sprintf("Full change preview · host %d/%d", min(m.reviewHost, hosts-1)+1, hosts))
+	return m.renderDocument([]string{title}, m.detailOffset, "Lines", m.previewHints())
 }
 func (m model) renderGuard(g group) string {
-	lines := []string{"CHECKMATE   Additional authorization", m.separator(), fmt.Sprintf("%s  %s  %d selected hosts", safe(g.sample.Benchmark), safe(g.sample.ID), m.selectedCount()), "Bulk Open -> Not a Finding changes require individual evidence review.", "No files have been written yet.", m.separator(), "Type OVERRIDE and press Enter to apply:", safe(m.ack) + "_", "Esc: return to confirmation"}
-	if m.message != "" {
-		lines = append(lines, "Notice: "+safe(m.message))
-	}
-	return m.frame(lines)
+	lines := []string{m.header("Additional authorization"), m.separator(), fmt.Sprintf("%s  %s  %d selected hosts", safe(g.sample.Benchmark), safe(g.sample.ID), m.selectedCount()), "Bulk Open -> Not a Finding changes require individual evidence review.", "No files have been written yet.", m.separator(), "Type OVERRIDE and press Enter to apply:", safe(m.ack) + "_", keyStyle.Render("Esc") + " return to confirmation"}
+	return m.frame(append(lines, m.notices()...))
 }
 func wrapLines(s string, width int) []string {
 	out := []string{}
@@ -382,20 +632,17 @@ func wrapLines(s string, width int) []string {
 	}
 	return out
 }
+func (m model) detailContent(g group) []string {
+	ref := g.matches[m.hostIndices(g)[m.host]]
+	width := max(20, m.width-6)
+	content := append(m.evidenceDocument(g, width), "", "Comment")
+	return append(content, blockText(m.files[ref.file].Rules[ref.rule].Comment, width, 2)...)
+}
 func (m model) renderDetails(g group) string {
 	ref := g.matches[m.hostIndices(g)[m.host]]
 	row := m.files[ref.file].Rules[ref.rule]
-	width := max(20, m.width-6)
-	content := m.evidenceDocument(g, width)
-	content = append(content, "", "Comment")
-	content = append(content, blockText(row.Comment, width, 2)...)
-	size := max(1, m.height-11)
-	start := min(m.detailOffset, max(0, len(content)-1))
-	end := min(len(content), start+size)
-	lines := []string{"CHECKMATE   Check and findings", fmt.Sprintf("%s  %s  %s", safe(row.Benchmark), safe(row.ID), statusBadge(row.Status)), m.separator()}
-	lines = append(lines, content[start:end]...)
-	lines = append(lines, fmt.Sprintf("Details lines %d-%d of %d", start+1, end, len(content)), m.separator(), "j/k scroll  PgUp/PgDn page  Home first  Esc/v return")
-	return m.frame(lines)
+	head := []string{m.header("Check and findings"), fmt.Sprintf("%s  %s  %s", safe(row.Benchmark), safe(row.ID), statusBadge(row.Status))}
+	return m.renderDocument(head, m.detailOffset, "Details lines", m.detailHints())
 }
 func (m model) browseSplit(hosts int) (hostRows, evidenceRows int) {
 	// Border, titles, separators, focused line, and the key hint sit outside the host list and the evidence panel.
@@ -406,9 +653,7 @@ func (m model) browseSplit(hosts int) (hostRows, evidenceRows int) {
 	if m.benchmark != "" {
 		fixed++
 	}
-	if m.message != "" {
-		fixed++
-	}
+	fixed += len(m.notices())
 	room := m.height - fixed
 	if room < 4 {
 		return 1, max(1, room-1)

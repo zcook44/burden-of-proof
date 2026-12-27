@@ -162,23 +162,60 @@ func WriteTailoringExports(dir string, sets []TailoringFile) ([]WrittenTailoring
 		}
 	}
 
+	// Stage every file before publishing any, so a full disk leaves nothing behind.
+	staged := make([]string, len(sets))
+	defer func() {
+		for _, name := range staged {
+			if name != "" {
+				os.Remove(name)
+			}
+		}
+	}()
+	for i, tf := range sets {
+		if staged[i], err = stageExport(dir, FormatTailoringYAML(tf)); err != nil {
+			return nil, err
+		}
+	}
 	written := make([]WrittenTailoring, 0, len(sets))
 	for i, tf := range sets {
-		f, err := os.OpenFile(paths[i], os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-		if err != nil {
+		if err := publishNew(staged[i], paths[i]); err != nil {
 			return written, err
-		}
-		_, werr := f.WriteString(FormatTailoringYAML(tf))
-		cerr := f.Close()
-		if werr != nil {
-			return written, werr
-		}
-		if cerr != nil {
-			return written, cerr
 		}
 		written = append(written, WrittenTailoring{Path: paths[i], Benchmark: tf.Benchmark, Release: tf.Release, Count: len(tf.Entries)})
 	}
-	return written, nil
+	return written, syncDir(dir)
+}
+
+func stageExport(dir, body string) (string, error) {
+	f, err := os.CreateTemp(dir, ".checkmate-*")
+	if err != nil {
+		return "", err
+	}
+	_, err = f.WriteString(body)
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		os.Remove(f.Name())
+		return "", err
+	}
+	return f.Name(), nil
+}
+
+// publishNew gives staged its final name without replacing an existing file.
+func publishNew(staged, path string) error {
+	err := os.Link(staged, path)
+	if err == nil || errors.Is(err, os.ErrExist) {
+		return err
+	}
+	// Some filesystems have no hard links.
+	if _, statErr := os.Lstat(path); !errors.Is(statErr, os.ErrNotExist) {
+		return fmt.Errorf("%s: refusing to overwrite an existing tailoring file", path)
+	}
+	return os.Rename(staged, path)
 }
 
 func tailoringFilename(benchmark string) (string, error) {

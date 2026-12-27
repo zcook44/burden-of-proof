@@ -58,7 +58,7 @@ func TestConfirmationPagesSelectedHosts(t *testing.T) {
 	m = key(m, "x")
 	m = key(m, "enter")
 	view := m.View()
-	if m.stage != confirm || !strings.Contains(view, "55 selected") || !strings.Contains(view, "Confirm this change") || !strings.Contains(view, "Was  Open 55") || !strings.Contains(view, "Y apply") || !strings.Contains(view, "╔") || lipgloss.Height(view) > 24 {
+	if m.stage != confirm || !strings.Contains(view, "55 selected") || !strings.Contains(view, "Apply: set 55 host(s) to NOT A FINDING") || !strings.Contains(view, "Was  Open 55") || !strings.Contains(view, "Y apply") || !strings.Contains(view, "╔") || lipgloss.Height(view) > 24 {
 		t.Fatal(view)
 	}
 	for _, line := range strings.Split(view, "\n") {

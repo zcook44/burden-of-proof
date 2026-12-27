@@ -175,9 +175,12 @@ func runQuarter(args []string, out, stderr io.Writer) int {
 		fmt.Fprintln(out, "QUARTER DRY RUN complete; no checklists written")
 		return 0
 	}
+	edited := false
 	if runRHEL {
 		fmt.Fprintln(out, "QUARTER batch-cklb")
-		if code := runBatch([]string{"--input-root", *inputRoot, "--library-root", *libraryRoot}, out, stderr); code != 0 {
+		code := runBatch([]string{"--input-root", *inputRoot, "--library-root", *libraryRoot}, out, stderr)
+		edited = code == exitEdited
+		if code != 0 && !edited {
 			fmt.Fprintln(stderr, "quarter: batch-cklb failed")
 			fmt.Fprintln(stderr, "quarter: stopped during the RHEL write. Run the same command again after fixing the reported scan. Identical checklists already written are skipped.")
 			return code
@@ -190,6 +193,10 @@ func runQuarter(args []string, out, stderr io.Writer) int {
 			fmt.Fprintln(stderr, "quarter: stopped during the Cisco write. RHEL checklists from this run stay in place. Run the same command again after fixing the reported device. Identical checklists are skipped.")
 			return code
 		}
+	}
+	if edited {
+		fmt.Fprintln(out, "QUARTER complete; edited checklists retained")
+		return exitEdited
 	}
 	fmt.Fprintln(out, "QUARTER complete")
 	return 0
